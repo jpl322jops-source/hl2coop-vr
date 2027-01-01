@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build-windows-x64:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
 
     steps:
@@ -51,7 +51,7 @@ jobs:
         shell: cmd
         run: |
           cd /d "%SDK_DIR%\src"
-          msbuild hl2coop_vr.sln /p:Configuration=Release /p:Platform=x64 /m /nologo /v:minimal
+          msbuild hl2coop_vr.sln /p:Configuration=Release /p:Platform=win64 /m /nologo /v:minimal
 
       - name: Verify outputs and package hl2coop_vr-windows-x64.zip
         shell: pwsh
