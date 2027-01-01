@@ -31,11 +31,7 @@ jobs:
         shell: pwsh
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP "source-sdk-2013"
-          git clone --depth 1 https://github.com/ValveSoftware/source-sdk-2013.git $sdk
-          Push-Location $sdk
-          git fetch --depth 1 origin 93cc9fd08e7fcf31c91429bedf205f4d369eadea
-          git checkout 93cc9fd08e7fcf31c91429bedf205f4d369eadea
-          Pop-Location
+          git config --global core.autocrlf false
           & .\apply.ps1 -TargetDir $sdk
           "SDK_DIR=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
