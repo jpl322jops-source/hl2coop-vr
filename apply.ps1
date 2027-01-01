@@ -1,0 +1,32 @@
+param(
+    [string]$TargetDir = (Join-Path $PSScriptRoot "source-sdk-2013")
+)
+
+$ErrorActionPreference = "Stop"
+$SdkCommit = "93cc9fd08e7fcf31c91429bedf205f4d369eadea"
+$PatchPath = Join-Path $PSScriptRoot "hl2coop-vr.patch"
+$OverlayPath = Join-Path $PSScriptRoot "overlay"
+
+if (-not (Test-Path (Join-Path $TargetDir ".git"))) {
+    Write-Host "Cloning ValveSoftware/source-sdk-2013 into $TargetDir..."
+    git clone https://github.com/ValveSoftware/source-sdk-2013.git $TargetDir
+}
+
+Push-Location $TargetDir
+try {
+    git fetch origin $SdkCommit --depth 1 2>$null | Out-Null
+    git checkout $SdkCommit
+    git apply --check $PatchPath
+    git apply $PatchPath
+    Copy-Item -Path (Join-Path $OverlayPath "*") -Destination $TargetDir -Recurse -Force
+} finally {
+    Pop-Location
+}
+
+Write-Host "Applied HL2 Co-op VR patch and overlay to $TargetDir"
+Write-Host "Next steps:"
+Write-Host "  1. Open 'Developer Command Prompt for VS 2022' (x64)."
+Write-Host "  2. cd `"$TargetDir\src`""
+Write-Host "  3. devtools\bin\vpc.exe /hl2mp /define:SOURCESDK +everything /nosrcctl /mksln hl2coop_vr.sln"
+Write-Host "  4. msbuild hl2coop_vr.sln /p:Configuration=Release /p:Platform=x64 /m -> game\mod_hl2mp\bin\x64\client.dll & server.dll"
+Write-Host "  5. Copy game\mod_hl2mp to Steam\steamapps\sourcemods\hl2coop_vr (add openvr_api.dll to bin\x64\ for VR)."

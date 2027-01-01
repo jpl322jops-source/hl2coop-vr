@@ -1,0 +1,192 @@
+{
+	"action_manifest_version": 1,
+	"alias_info": {},
+	"bindings": {
+		"/actions/main": {
+			"poses": [
+				{
+					"output": "/actions/main/in/lefthandpose",
+					"path": "/user/hand/left/pose/raw"
+				},
+				{
+					"output": "/actions/main/in/righthandpose",
+					"path": "/user/hand/right/pose/raw"
+				}
+			],
+			"sources": [
+				{
+					"inputs": {
+						"position": {
+							"output": "/actions/main/in/move"
+						},
+						"click": {
+							"output": "/actions/main/in/sprint"
+						},
+						"touch": {
+							"output": "/actions/main/in/left_thumb_touch"
+						}
+					},
+					"mode": "joystick",
+					"path": "/user/hand/left/input/thumbstick"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/altfire"
+						},
+						"pull": {
+							"output": "/actions/main/in/altfireanalog"
+						},
+						"touch": {
+							"output": "/actions/main/in/left_index_touch"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.55",
+						"click_deactivate_threshold": "0.35"
+					},
+					"path": "/user/hand/left/input/trigger"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/duck"
+						},
+						"pull": {
+							"output": "/actions/main/in/left_grip_analog"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.65",
+						"click_deactivate_threshold": "0.45"
+					},
+					"path": "/user/hand/left/input/grip"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/flashlight"
+						},
+						"touch": {
+							"output": "/actions/main/in/left_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/left/input/a"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/menu"
+						},
+						"touch": {
+							"output": "/actions/main/in/left_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/left/input/b"
+				},
+				{
+					"inputs": {
+						"touch": {
+							"output": "/actions/main/in/left_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/left/input/trackpad"
+				},
+				{
+					"inputs": {
+						"position": {
+							"output": "/actions/main/in/turn"
+						},
+						"click": {
+							"output": "/actions/main/in/menu"
+						},
+						"touch": {
+							"output": "/actions/main/in/right_thumb_touch"
+						}
+					},
+					"mode": "joystick",
+					"path": "/user/hand/right/input/thumbstick"
+				},
+				{
+					"inputs": {
+						"touch": {
+							"output": "/actions/main/in/right_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/right/input/trackpad"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/fire"
+						},
+						"pull": {
+							"output": "/actions/main/in/fireanalog"
+						},
+						"touch": {
+							"output": "/actions/main/in/right_index_touch"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.55",
+						"click_deactivate_threshold": "0.35"
+					},
+					"path": "/user/hand/right/input/trigger"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/use"
+						},
+						"pull": {
+							"output": "/actions/main/in/right_grip_analog"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.65",
+						"click_deactivate_threshold": "0.45"
+					},
+					"path": "/user/hand/right/input/grip"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/jump"
+						},
+						"touch": {
+							"output": "/actions/main/in/right_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/right/input/a"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/reload"
+						},
+						"touch": {
+							"output": "/actions/main/in/right_thumb_touch"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/right/input/b"
+				}
+			]
+		}
+	},
+	"category": "steamvr_input",
+	"controller_type": "knuckles",
+	"description": "Default Valve Index (Knuckles) bindings for Half-Life 2 Co-op VR",
+	"name": "HL2 Co-op VR - Valve Index",
+	"options": {},
+	"simulated_actions": []
+}

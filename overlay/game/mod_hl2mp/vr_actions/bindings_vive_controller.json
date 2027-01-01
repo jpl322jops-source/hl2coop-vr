@@ -1,0 +1,130 @@
+{
+	"action_manifest_version": 1,
+	"alias_info": {},
+	"bindings": {
+		"/actions/main": {
+			"poses": [
+				{
+					"output": "/actions/main/in/lefthandpose",
+					"path": "/user/hand/left/pose/raw"
+				},
+				{
+					"output": "/actions/main/in/righthandpose",
+					"path": "/user/hand/right/pose/raw"
+				}
+			],
+			"sources": [
+				{
+					"inputs": {
+						"position": {
+							"output": "/actions/main/in/move"
+						},
+						"click": {
+							"output": "/actions/main/in/sprint"
+						},
+						"touch": {
+							"output": "/actions/main/in/left_thumb_touch"
+						}
+					},
+					"mode": "joystick",
+					"path": "/user/hand/left/input/trackpad"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/altfire"
+						},
+						"pull": {
+							"output": "/actions/main/in/altfireanalog"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.55",
+						"click_deactivate_threshold": "0.35"
+					},
+					"path": "/user/hand/left/input/trigger"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/duck"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/left/input/grip"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/menu"
+						},
+						"long": {
+							"output": "/actions/main/in/flashlight"
+						}
+					},
+					"mode": "button",
+					"parameters": {
+						"long_press_time": "0.45"
+					},
+					"path": "/user/hand/left/input/application_menu"
+				},
+				{
+					"inputs": {
+						"position": {
+							"output": "/actions/main/in/turn"
+						},
+						"click": {
+							"output": "/actions/main/in/jump"
+						},
+						"touch": {
+							"output": "/actions/main/in/right_thumb_touch"
+						}
+					},
+					"mode": "joystick",
+					"path": "/user/hand/right/input/trackpad"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/fire"
+						},
+						"pull": {
+							"output": "/actions/main/in/fireanalog"
+						}
+					},
+					"mode": "trigger",
+					"parameters": {
+						"click_activate_threshold": "0.55",
+						"click_deactivate_threshold": "0.35"
+					},
+					"path": "/user/hand/right/input/trigger"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/use"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/right/input/grip"
+				},
+				{
+					"inputs": {
+						"click": {
+							"output": "/actions/main/in/reload"
+						}
+					},
+					"mode": "button",
+					"path": "/user/hand/right/input/application_menu"
+				}
+			]
+		}
+	},
+	"category": "steamvr_input",
+	"controller_type": "vive_controller",
+	"description": "Default HTC Vive Controller bindings for Half-Life 2 Co-op VR",
+	"name": "HL2 Co-op VR - Vive Controller",
+	"options": {},
+	"simulated_actions": []
+}

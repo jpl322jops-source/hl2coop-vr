@@ -1,0 +1,12 @@
+source-sdk-2013/
+build/
+dist/
+*.so
+*.so.dbg
+*.dll
+*.pdb
+*.lib
+*.a
+*.zip
+.DS_Store
+Thumbs.db

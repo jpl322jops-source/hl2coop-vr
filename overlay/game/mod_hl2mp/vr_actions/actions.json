@@ -1,0 +1,170 @@
+{
+	"version": 1,
+	"minimum_required_version": 1,
+	"default_bindings": [
+		{
+			"controller_type": "oculus_touch",
+			"binding_url": "bindings_oculus_touch.json"
+		},
+		{
+			"controller_type": "knuckles",
+			"binding_url": "bindings_knuckles.json"
+		},
+		{
+			"controller_type": "vive_controller",
+			"binding_url": "bindings_vive_controller.json"
+		}
+	],
+	"actions": [
+		{
+			"name": "/actions/main/in/move",
+			"type": "vector2",
+			"requirement": "mandatory"
+		},
+		{
+			"name": "/actions/main/in/turn",
+			"type": "vector2",
+			"requirement": "mandatory"
+		},
+		{
+			"name": "/actions/main/in/fire",
+			"type": "boolean",
+			"requirement": "mandatory"
+		},
+		{
+			"name": "/actions/main/in/fireanalog",
+			"type": "vector1",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/altfire",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/altfireanalog",
+			"type": "vector1",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/jump",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/reload",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/use",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/sprint",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/duck",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/flashlight",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/weaponnext",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/weaponprev",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/menu",
+			"type": "boolean",
+			"requirement": "suggested"
+		},
+		{
+			"name": "/actions/main/in/left_thumb_touch",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/right_thumb_touch",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/left_index_touch",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/right_index_touch",
+			"type": "boolean",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/left_grip_analog",
+			"type": "vector1",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/right_grip_analog",
+			"type": "vector1",
+			"requirement": "optional"
+		},
+		{
+			"name": "/actions/main/in/lefthandpose",
+			"type": "pose",
+			"requirement": "mandatory"
+		},
+		{
+			"name": "/actions/main/in/righthandpose",
+			"type": "pose",
+			"requirement": "mandatory"
+		}
+	],
+	"action_sets": [
+		{
+			"name": "/actions/main",
+			"usage": "single"
+		}
+	],
+	"localization": [
+		{
+			"language_tag": "en_US",
+			"/actions/main": "Half-Life 2 Co-op VR",
+			"/actions/main/in/move": "Move",
+			"/actions/main/in/turn": "Turn / Switch Weapon (Up/Down)",
+			"/actions/main/in/fire": "Primary Fire / Menu Click",
+			"/actions/main/in/fireanalog": "Primary Trigger Analog",
+			"/actions/main/in/altfire": "Alt Fire / Gravity Gun Pull",
+			"/actions/main/in/altfireanalog": "Alt Fire Trigger Analog",
+			"/actions/main/in/jump": "Jump",
+			"/actions/main/in/reload": "Reload",
+			"/actions/main/in/use": "Use / Interact",
+			"/actions/main/in/sprint": "Sprint",
+			"/actions/main/in/duck": "Crouch / Duck",
+			"/actions/main/in/flashlight": "Flashlight",
+			"/actions/main/in/weaponnext": "Next Weapon",
+			"/actions/main/in/weaponprev": "Previous Weapon",
+			"/actions/main/in/menu": "Pause / Esc Menu",
+			"/actions/main/in/left_thumb_touch": "Left Thumb Capacitive Touch",
+			"/actions/main/in/right_thumb_touch": "Right Thumb Capacitive Touch",
+			"/actions/main/in/left_index_touch": "Left Index Trigger Touch",
+			"/actions/main/in/right_index_touch": "Right Index Trigger Touch",
+			"/actions/main/in/left_grip_analog": "Left Grip Analog",
+			"/actions/main/in/right_grip_analog": "Right Grip Analog",
+			"/actions/main/in/lefthandpose": "Left Hand Pose",
+			"/actions/main/in/righthandpose": "Right Hand Pose"
+		}
+	]
+}
