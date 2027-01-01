@@ -9,15 +9,18 @@ $OverlayPath = Join-Path $PSScriptRoot "overlay"
 
 if (-not (Test-Path (Join-Path $TargetDir ".git"))) {
     Write-Host "Cloning ValveSoftware/source-sdk-2013 into $TargetDir..."
-    git clone https://github.com/ValveSoftware/source-sdk-2013.git $TargetDir
+    git clone -c core.autocrlf=false --depth 1 https://github.com/ValveSoftware/source-sdk-2013.git $TargetDir
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
 }
 
 Push-Location $TargetDir
 try {
-    git fetch origin $SdkCommit --depth 1 2>$null | Out-Null
-    git checkout $SdkCommit
-    git apply --check $PatchPath
-    git apply $PatchPath
+    git config core.autocrlf false
+    git fetch --depth 1 origin $SdkCommit 2>$null | Out-Null
+    git checkout -f $SdkCommit
+    if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+    git apply --whitespace=nowarn $PatchPath
+    if ($LASTEXITCODE -ne 0) { throw "git apply failed ($LASTEXITCODE)" }
     Copy-Item -Path (Join-Path $OverlayPath "*") -Destination $TargetDir -Recurse -Force
 } finally {
     Pop-Location
