@@ -47,12 +47,18 @@ jobs:
           devtools\bin\vpc.exe /hl2mp /define:SOURCESDK +everything /nosrcctl /mksln hl2coop_vr.sln
           type hl2coop_vr.sln
 
+      - name: Patch .vcxproj python custom build path
+        shell: pwsh
+        run: |
+          $py = Join-Path $env:pythonLocation "python.exe"
+          $srv = Join-Path $env:SDK_DIR "src\game\server\server_win64_hl2mp.vcxproj"
+          (Get-Content $srv -Raw) -replace 'python (\.\.\\.*texttoarray\.py)', "`"$py`" `$1" | Set-Content $srv -NoNewline
+          Select-String -Path $srv -Pattern "texttoarray\.py"
+
       - name: Build client.dll and server.dll (Release x64)
         shell: cmd
         run: |
           cd /d "%SDK_DIR%\src"
-          set "PATH=%pythonLocation%;%pythonLocation%\Scripts;%PATH%"
-          where python
           msbuild hl2coop_vr.sln /p:Configuration=Release /p:Platform=win64 /m /nologo /v:minimal
 
       - name: Verify outputs and package hl2coop_vr-windows-x64.zip
