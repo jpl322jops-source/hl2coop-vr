@@ -14,15 +14,20 @@ if (-not (Test-Path (Join-Path $TargetDir ".git"))) {
 }
 
 Push-Location $TargetDir
+$TempPatch = Join-Path $env:TEMP ("hl2coop-vr-" + [guid]::NewGuid().ToString("N") + ".patch")
 try {
     git config core.autocrlf false
     git fetch --depth 1 origin $SdkCommit 2>$null | Out-Null
     git checkout -f $SdkCommit
     if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
-    git apply --whitespace=nowarn $PatchPath
+    $patchBytes = [System.IO.File]::ReadAllBytes($PatchPath)
+    $lfBytes = [System.Text.Encoding]::UTF8.GetBytes(([System.Text.Encoding]::UTF8.GetString($patchBytes) -replace "`r`n", "`n"))
+    [System.IO.File]::WriteAllBytes($TempPatch, $lfBytes)
+    git apply --whitespace=nowarn $TempPatch
     if ($LASTEXITCODE -ne 0) { throw "git apply failed ($LASTEXITCODE)" }
     Copy-Item -Path (Join-Path $OverlayPath "*") -Destination $TargetDir -Recurse -Force
 } finally {
+    if (Test-Path $TempPatch) { Remove-Item $TempPatch -Force }
     Pop-Location
 }
 
