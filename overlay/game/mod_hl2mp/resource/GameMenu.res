@@ -2,53 +2,49 @@
 {
 	"1"
 	{
-		"label" "RESUME GAME"
+		"label" "ПРОДОЛЖИТЬ"
 		"command" "ResumeGame"
 		"OnlyInGame" "1"
 	}
 	"2"
 	{
-		"label" "VR SETTINGS"
+		"label" "НАСТРОЙКИ VR"
 		"command" "engine hl2vr_menu"
 	}
 	"3"
 	{
-		"label" "CREATE SERVER"
-		"command" "OpenCreateMultiplayerGameDialog"
+		"label" "МОДЕЛЬ ИГРОКА"
+		"command" "engine hl2vr_playermodel"
 	}
 	"4"
 	{
-		"label" "FIND SERVERS"
-		"command" "OpenServerBrowser"
+		"label" "VR ВКЛ / ВЫКЛ"
+		"command" "engine vr_toggle"
 	}
 	"5"
 	{
-		"label" "OPTIONS"
-		"command" "OpenOptionsDialog"
+		"label" "СОЗДАТЬ СЕРВЕР"
+		"command" "OpenCreateMultiplayerGameDialog"
 	}
 	"6"
 	{
-		"label" "ACTIVATE VR"
-		"command" "engine vr_activate"
-		"OnlyWhenVREnabled" "1"
-		"OnlyWhenVRInactive" "1"
+		"label" "СПИСОК СЕРВЕРОВ"
+		"command" "OpenServerBrowser"
 	}
 	"7"
 	{
-		"label" "DEACTIVATE VR"
-		"command" "engine vr_deactivate"
-		"OnlyWhenVREnabled" "1"
-		"OnlyWhenVRActive" "1"
+		"label" "НАСТРОЙКИ ИГРЫ"
+		"command" "OpenOptionsDialog"
 	}
 	"8"
 	{
-		"label" "DISCONNECT"
+		"label" "ОТКЛЮЧИТЬСЯ"
 		"command" "Disconnect"
 		"OnlyInGame" "1"
 	}
 	"9"
 	{
-		"label" "QUIT"
+		"label" "ВЫХОД"
 		"command" "Quit"
 	}
 }

@@ -17,10 +17,14 @@
 
 class CHl2CoopVRMenuPanel;
 
-// Toggle, show/hide, or query the VR Settings VGUI menu panel.
+// Toggle, show/hide, open a specific tab, or query the VR Settings VGUI menu panel.
 void HL2VRMenu_Toggle();
 void HL2VRMenu_Show( bool bShow );
+void HL2VRMenu_OpenTab( int nTab );
 bool HL2VRMenu_IsVisible();
+
+// Paints a styled translucent HEV-glass backdrop & Lambda header behind the VR Esc / Main Menu.
+void HL2VRMenu_PaintStyledEscBackdrop( int viewW, int viewH, bool bInGame );
 
 // Cleanly destroys the VGUI menu panel during client/VR shutdown.
 void HL2VRMenu_Shutdown();

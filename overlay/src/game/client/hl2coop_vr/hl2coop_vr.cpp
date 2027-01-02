@@ -7,6 +7,7 @@
 
 #include "cbase.h"
 #include "hl2coop_vr/hl2coop_vr.h"
+#include "hl2coop_vr/hl2coop_vr_hands.h"
 #include "hl2coop_vr/hl2coop_vr_input.h"
 #include "hl2coop_vr/hl2coop_vr_menu.h"
 #include "hl2coop_vr/hl2coop_vr_scope.h"
@@ -51,10 +52,16 @@ CHl2CoopVR g_Hl2CoopVR;
 
 static ConVar hl2vr_debug( "hl2vr_debug", "0", 0, "Log VR render-stage pixel probes + view state to /tmp/hl2coop_vr.log (~every 120 frames)." );
 static ConVar hl2vr_scale( "hl2vr_scale", "0.8", FCVAR_ARCHIVE, "VR render target resolution scale." );
+ConVar hl2vr_brightness( "hl2vr_brightness", "1.15", FCVAR_ARCHIVE, "VR scene brightness / tone-mapping scale (0.5 - 2.5)." );
 static ConVar hl2vr_mirror( "hl2vr_mirror", "1", FCVAR_ARCHIVE, "Mirror left VR eye to desktop window after submitting both eyes to SteamVR." );
 static ConVar hl2vr_hand_aim( "hl2vr_hand_aim", "1", FCVAR_ARCHIVE, "Use 6DoF right VR controller for aiming and viewmodel." );
 static ConVar hl2vr_turn_speed( "hl2vr_turn_speed", "120.0", FCVAR_ARCHIVE, "Smooth turn speed in degrees per second." );
 static ConVar hl2vr_deadzone( "hl2vr_deadzone", "0.18", FCVAR_ARCHIVE, "Thumbstick deadzone." );
+static ConVar hl2vr_quest_pad( "hl2vr_quest_pad", "1", FCVAR_ARCHIVE, "Orient free hands along the Quest button face instead of the handle." );
+static ConVar hl2vr_quest_pad_pitch( "hl2vr_quest_pad_pitch", "35", FCVAR_ARCHIVE, "Quest button face pitch relative to the tracked frame, in degrees.", true, -90, true, 90 );
+static ConVar hl2vr_left_pitch( "hl2vr_left_pitch", "0", FCVAR_ARCHIVE, "Left palm pitch in degrees." );
+static ConVar hl2vr_left_yaw( "hl2vr_left_yaw", "-10", FCVAR_ARCHIVE, "Left palm yaw in degrees; negative turns inward." );
+static ConVar hl2vr_left_roll( "hl2vr_left_roll", "0", FCVAR_ARCHIVE, "Left palm roll in degrees." );
 static ConVar hl2vr_hand_pitch_offset( "hl2vr_hand_pitch_offset", "35.0", FCVAR_ARCHIVE, "Pitch offset (deg) to align weapon barrel with VR controller grip." );
 ConVar hl2vr_use_custom_proj( "hl2vr_use_custom_proj", "1", FCVAR_ARCHIVE, "Use OpenVR off-center projection matrix override (1) or Source FOV projection (0)." );
 static ConVar hl2vr_flip_proj_x( "hl2vr_flip_proj_x", "0", 0, "Flip horizontal off-center optical axis sign (m[0][2]) in VR projection matrix." );
@@ -114,6 +121,7 @@ typedef void ( *PFN_glEnable )( unsigned int cap );
 typedef void ( *PFN_glDisable )( unsigned int cap );
 typedef unsigned char ( *PFN_glIsTexture )( unsigned int texture );
 typedef unsigned char ( *PFN_glIsFramebuffer )( unsigned int framebuffer );
+typedef void ( *PFN_glGetTexLevelParameteriv )( unsigned int target, int level, unsigned int pname, int *params );
 static PFN_glGetIntegerv s_pfnGlGetIntegerv = NULL;
 static PFN_glGetFramebufferAttachmentParameteriv s_pfnGlGetFBAttachmentParam = NULL;
 static PFN_glFlush s_pfnGlFlush = NULL;
@@ -128,6 +136,7 @@ static PFN_glEnable s_pfnGlEnable = NULL;
 static PFN_glDisable s_pfnGlDisable = NULL;
 static PFN_glIsTexture s_pfnGlIsTexture = NULL;
 static PFN_glIsFramebuffer s_pfnGlIsFramebuffer = NULL;
+static PFN_glGetTexLevelParameteriv s_pfnGlGetTexLevelParameteriv = NULL;
 static bool s_bGLProcsResolved = false;
 
 static void *ResolveGLProc( const char *name )
@@ -176,6 +185,8 @@ static const unsigned int HL2VR_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8CD0;
 static const unsigned int HL2VR_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8CD1;
 static const unsigned int HL2VR_GL_COLOR_BUFFER_BIT = 0x00004000;
 static const unsigned int HL2VR_GL_LINEAR = 0x2601;
+static const unsigned int HL2VR_GL_TEXTURE_INTERNAL_FORMAT = 0x1003;
+static const unsigned int HL2VR_GL_SRGB8_ALPHA8 = 0x8C43;
 
 static void EnsureGLProcs()
 {
@@ -196,6 +207,7 @@ static void EnsureGLProcs()
 	s_pfnGlDisable = (PFN_glDisable)ResolveGLProc( "glDisable" );
 	s_pfnGlIsTexture = (PFN_glIsTexture)ResolveGLProc( "glIsTexture" );
 	s_pfnGlIsFramebuffer = (PFN_glIsFramebuffer)ResolveGLProc( "glIsFramebuffer" );
+	s_pfnGlGetTexLevelParameteriv = (PFN_glGetTexLevelParameteriv)ResolveGLProc( "glGetTexLevelParameteriv" );
 	VRLog( "GL procs: getInt=%p getFB=%p flush=%p bindFB=%p blitFB=%p readPx=%p activeTex=%p bindTex=%p",
 		(void *)s_pfnGlGetIntegerv, (void *)s_pfnGlGetFBAttachmentParam,
 		(void *)s_pfnGlFlush, (void *)s_pfnGlBindFramebuffer, (void *)s_pfnGlBlitFramebuffer,
@@ -250,7 +262,15 @@ CHl2CoopVR::CHl2CoopVR()
 	: m_pOpenVRLib( NULL )
 	, m_pVRSystem( NULL )
 	, m_pVRCompositor( NULL )
+	, m_pVROverlay( NULL )
+	, m_ulLoadingOverlay( 0 )
+	, m_bLoadingOverlayVisible( false )
+	, m_bInLevelTransition( false )
+	, m_bLevelReadyForFadeIn( false )
+	, m_nPostLoadStableFrames( 0 )
+	, m_bHasLastRawHmdMat( false )
 	, m_bInitialized( false )
+	, m_bSessionOpen( false )
 	, m_bActive( false )
 	, m_bForceVR( false )
 	, m_nRenderWidth( 1440 )
@@ -260,6 +280,7 @@ CHl2CoopVR::CHl2CoopVR()
 	, m_bLastWorldHandAimValid( false )
 	, m_nLastWgpErr( 0 )
 	, m_bLoggedFirstSubmit( false )
+	, m_bNativeSystemTable( false )
 	, m_bPosesValidForFrame( false )
 	, m_pMatSystem( NULL )
 {
@@ -267,6 +288,8 @@ CHl2CoopVR::CHl2CoopVR()
 	m_bProbeActive[0] = m_bProbeActive[1] = false;
 	m_matMideyePose.Identity();
 	memset( m_Hands, 0, sizeof( m_Hands ) );
+	m_gripDevice[0] = m_gripDevice[1] = k_unTrackedDeviceIndexInvalid;
+	m_hasGrip[0] = m_hasGrip[1] = false;
 	m_Hands[0].matPose.Identity();
 	m_Hands[1].matPose.Identity();
 	m_vecLastWorldHandOrigin.Init();
@@ -276,9 +299,15 @@ CHl2CoopVR::CHl2CoopVR()
 	m_nLastSubmitErr[0] = m_nLastSubmitErr[1] = -1;
 	m_nCachedGLFbo[0] = m_nCachedGLFbo[1] = 0;
 	m_nCachedGLTex[0] = m_nCachedGLTex[1] = 0;
+	m_nCachedGLTexFmt[0] = m_nCachedGLTexFmt[1] = 0;
 	m_pCachedEyeRT[0] = m_pCachedEyeRT[1] = NULL;
 	m_bEyeSubmitted[0] = m_bEyeSubmitted[1] = false;
 	m_nConsecutiveInvalidTex[0] = m_nConsecutiveInvalidTex[1] = 0;
+	memset( m_aLastRawHmdMat, 0, sizeof( m_aLastRawHmdMat ) );
+	m_aLastRawHmdMat[0][0] = 1.0f;
+	m_aLastRawHmdMat[1][1] = 1.0f;
+	m_aLastRawHmdMat[2][2] = 1.0f;
+	m_aLastRawHmdMat[1][3] = 1.6f;
 }
 
 CHl2CoopVR::~CHl2CoopVR()
@@ -393,10 +422,13 @@ bool CHl2CoopVR::InitOpenVRSession()
 		return false;
 	}
 
+	m_gripDevice[0] = m_gripDevice[1] = k_unTrackedDeviceIndexInvalid;
+	m_bSessionOpen = true;
 	char ifaceBuf[128];
 	V_snprintf( ifaceBuf, sizeof( ifaceBuf ), "FnTable:%s", IVRSystem_Version );
 	m_pVRSystem = (VR_IVRSystem_FnTable *)s_pfnVR_GetGenericInterface( ifaceBuf, &err );
-	if ( !m_pVRSystem || err != EVRInitError_VRInitError_None )
+	m_bNativeSystemTable = m_pVRSystem && err == EVRInitError_VRInitError_None;
+	if ( !m_bNativeSystemTable )
 	{
 		m_pVRSystem = (VR_IVRSystem_FnTable *)s_pfnVR_GetGenericInterface( "FnTable:IVRSystem_022", &err );
 	}
@@ -415,6 +447,22 @@ bool CHl2CoopVR::InitOpenVRSession()
 		return false;
 	}
 
+	// Acquire optional IVROverlay for native 90Hz HL:Alyx-style level transition cards
+	V_snprintf( ifaceBuf, sizeof( ifaceBuf ), "FnTable:%s", IVROverlay_Version );
+	m_pVROverlay = (VR_IVROverlay_FnTable *)s_pfnVR_GetGenericInterface( ifaceBuf, &err );
+	if ( !m_pVROverlay || err != EVRInitError_VRInitError_None )
+	{
+		m_pVROverlay = (VR_IVROverlay_FnTable *)s_pfnVR_GetGenericInterface( "FnTable:IVROverlay_027", &err );
+	}
+	if ( !m_pVROverlay || err != EVRInitError_VRInitError_None )
+	{
+		m_pVROverlay = (VR_IVROverlay_FnTable *)s_pfnVR_GetGenericInterface( "FnTable:IVROverlay_025", &err );
+	}
+	if ( m_pVROverlay )
+	{
+		InitLoadingOverlay();
+	}
+
 	uint32_t w = 0, h = 0;
 	m_pVRSystem->GetRecommendedRenderTargetSize( &w, &h );
 	if ( w > 0 && h > 0 )
@@ -431,7 +479,23 @@ bool CHl2CoopVR::InitOpenVRSession()
 
 void CHl2CoopVR::ShutdownOpenVRSession()
 {
+	// Deactivate and client shutdown can both run for the same session.
+	if ( !m_bSessionOpen )
+		return;
+	m_bSessionOpen = false;
+	ShutdownLoadingOverlay();
+	if ( m_pVRCompositor && m_bInLevelTransition )
+	{
+		if ( m_pVRCompositor->FadeGrid )
+			m_pVRCompositor->FadeGrid( 0.0f, false );
+		if ( m_pVRCompositor->FadeToColor )
+			m_pVRCompositor->FadeToColor( 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false );
+	}
+	m_bInLevelTransition = false;
+	m_bLevelReadyForFadeIn = false;
+	m_nPostLoadStableFrames = 0;
 	g_Hl2CoopVRInput.Shutdown();
+	m_pVROverlay = NULL;
 	m_pVRSystem = NULL;
 	m_pVRCompositor = NULL;
 	if ( s_pfnVR_ShutdownInternal )
@@ -471,6 +535,8 @@ InitReturnVal_t CHl2CoopVR::Init()
 
 void CHl2CoopVR::Shutdown()
 {
+	if ( !m_bInitialized && !m_pOpenVRLib )
+		return;
 	HL2VRMenu_Shutdown();
 	Deactivate();
 	ShutdownRenderTargets();
@@ -585,9 +651,19 @@ bool CHl2CoopVR::DoDistortionProcessing( VREye eEye )
 			pRenderContext->PopRenderTargetAndViewport();
 			if ( fboId != 0 && glTexId > 0 )
 			{
+				int texInternalFmt = 0;
+				if ( s_pfnGlBindTexture && s_pfnGlGetTexLevelParameteriv )
+				{
+					int savedTex2D = 0;
+					s_pfnGlGetIntegerv( HL2VR_GL_TEXTURE_BINDING_2D, &savedTex2D );
+					s_pfnGlBindTexture( HL2VR_GL_TEXTURE_2D, (unsigned int)glTexId );
+					s_pfnGlGetTexLevelParameteriv( HL2VR_GL_TEXTURE_2D, 0, HL2VR_GL_TEXTURE_INTERNAL_FORMAT, &texInternalFmt );
+					s_pfnGlBindTexture( HL2VR_GL_TEXTURE_2D, (unsigned int)savedTex2D );
+				}
 				m_pCachedEyeRT[eyeIdx] = pEyeRT;
 				m_nCachedGLFbo[eyeIdx] = fboId;
 				m_nCachedGLTex[eyeIdx] = glTexId;
+				m_nCachedGLTexFmt[eyeIdx] = texInternalFmt;
 			}
 		}
 
@@ -669,7 +745,13 @@ bool CHl2CoopVR::DoDistortionProcessing( VREye eEye )
 			Texture_t vrTex;
 			vrTex.handle = (void *)(uintptr_t)glTexId;
 			vrTex.eType = ETextureType_TextureType_OpenGL;
-			vrTex.eColorSpace = EColorSpace_ColorSpace_Auto;
+			// If ToGL created a real GL_SRGB8_ALPHA8 surface, hardware GL_FRAMEBUFFER_SRGB
+			// already encoded shaders' linear output to sRGB (ColorSpace_Auto).
+			// If ToGL fell back to GL_RGBA8, pixel values are linear: pass ColorSpace_Linear
+			// so SteamVR's Vulkan compositor encodes Linear->sRGB instead of double-darkening.
+			vrTex.eColorSpace = ( m_nCachedGLTexFmt[eyeIdx] == (int)HL2VR_GL_SRGB8_ALPHA8 )
+				? EColorSpace_ColorSpace_Auto
+				: EColorSpace_ColorSpace_Linear;
 
 			VRTextureBounds_t bounds = { 0.0f, 1.0f, 1.0f, 0.0f };
 			EVREye ovrEye = ( eEye == VREye_Left ) ? EVREye_Eye_Left : EVREye_Eye_Right;
@@ -717,6 +799,15 @@ bool CHl2CoopVR::DoDistortionProcessing( VREye eEye )
 			if ( eEye == VREye_Right || ( m_bEyeSubmitted[0] && m_bEyeSubmitted[1] ) )
 			{
 				m_bPosesValidForFrame = false;
+				if ( m_bInLevelTransition )
+				{
+					const bool stereoReady = m_bEyeSubmitted[0] && m_bEyeSubmitted[1] &&
+						m_nLastSubmitErr[0] == 0 && m_nLastSubmitErr[1] == 0;
+					if ( !stereoReady || !( m_bLevelReadyForFadeIn || ( engine && engine->IsInGame() ) ) )
+						m_nPostLoadStableFrames = 0;
+					else if ( ++m_nPostLoadStableFrames >= 3 )
+						FinishLevelTransition();
+				}
 			}
 
 			// Mirror left eye onto desktop window AFTER both eyes have been submitted & flushed
@@ -753,8 +844,8 @@ bool CHl2CoopVR::DoDistortionProcessing( VREye eEye )
 			if ( bShouldLog || bErrChanged )
 			{
 				Vector hmdPos = m_matMideyePose.GetTranslation();
-				VRLog( "Submit[%d]: eye=%d rt=%dx%d fbo=%d fbStatus=0x%x tex=%d depthType=0x%x centerRGBA=(%u,%u,%u,%u) nonBlack=%d/9 maxRGB=%u ingame=%d gameUI=%d hmd=(%.1f,%.1f,%.1f) err=%d",
-					s_nFrameLogCounter, eyeIdx, pEyeRT->GetActualWidth(), pEyeRT->GetActualHeight(), fboId, fbStatus, glTexId, depthObjType,
+				VRLog( "Submit[%d]: eye=%d rt=%dx%d fbo=%d fbStatus=0x%x tex=%d texFmt=0x%x cs=%d depthType=0x%x centerRGBA=(%u,%u,%u,%u) nonBlack=%d/9 maxRGB=%u ingame=%d gameUI=%d hmd=(%.1f,%.1f,%.1f) err=%d",
+					s_nFrameLogCounter, eyeIdx, pEyeRT->GetActualWidth(), pEyeRT->GetActualHeight(), fboId, fbStatus, glTexId, m_nCachedGLTexFmt[eyeIdx], (int)vrTex.eColorSpace, depthObjType,
 					px[0], px[1], px[2], px[3], nonBlack, maxRGB,
 					engine ? (int)engine->IsInGame() : -1,
 					enginevgui ? (int)enginevgui->IsGameUIVisible() : -1,
@@ -804,6 +895,67 @@ VMatrix CHl2CoopVR::GetMideyePose()
 	return m_matMideyePose;
 }
 
+// Query the rigid grip attachment once per controller, not once per eye.
+// Keep the gameplay pose (aim, movement and networking) in the raw frame.
+void CHl2CoopVR::ResolveGrip( HL2VRHand_t hand, uint32 deviceIndex )
+{
+	m_gripDevice[hand] = deviceIndex;
+	m_hasGrip[hand] = false;
+	if ( !m_bNativeSystemTable || !s_pfnVR_GetGenericInterface )
+		return;
+
+	char model[256] = {};
+	ETrackedPropertyError propErr;
+	uint32 length = m_pVRSystem->GetStringTrackedDeviceProperty( deviceIndex,
+		ETrackedDeviceProperty_Prop_RenderModelName_String, model, sizeof( model ), &propErr );
+	if ( propErr != ETrackedPropertyError_TrackedProp_Success || length <= 1 || length > sizeof( model ) )
+		return;
+
+	EVRInitError err = EVRInitError_VRInitError_None;
+	char iface[128];
+	V_snprintf( iface, sizeof( iface ), "FnTable:%s", IVRRenderModels_Version );
+	VR_IVRRenderModels_FnTable *models = (VR_IVRRenderModels_FnTable *)s_pfnVR_GetGenericInterface( iface, &err );
+	if ( !models || err != EVRInitError_VRInitError_None || !models->GetComponentState )
+		return;
+
+	VRControllerState_t buttons = {};
+	RenderModel_ControllerMode_State_t mode = {};
+	RenderModel_ComponentState_t grip = {};
+	char component[] = "handgrip";
+	if ( !models->GetComponentState( model, component, &buttons, &mode, &grip ) )
+	{
+		VRLog( "No handgrip attachment for %s, using tracked pose", model );
+		return;
+	}
+
+	VMatrix pose = OpenVRMatrix34ToSource( grip.mTrackingToComponentLocal );
+	const Vector pos = pose.GetTranslation();
+	if ( !pos.IsValid() || pos.LengthSqr() > 16.0f * 16.0f || !pose.IsRotationMatrix() )
+		return;
+	m_questPad[hand] = V_stristr( model, "oculus_quest_plus_controller_" ) ||
+		V_stristr( model, "oculus_quest2_controller_" );
+	m_rawFromGrip[hand] = pose;
+	m_hasGrip[hand] = true;
+	VRLog( "Handgrip %s: %.2f %.2f %.2f", model, pos.x, pos.y, pos.z );
+}
+
+bool CHl2CoopVR::GetGripTransform( HL2VRHand_t hand, VMatrix &rawFromGrip ) const
+{
+	if ( !m_hasGrip[hand] )
+	{
+		rawFromGrip.Identity();
+		return false;
+	}
+	// The tangent of the Quest 2 / Touch Plus thumbstick deck points
+	// ~35 degrees down in Source's tracked frame. Keep the grip centre.
+	if ( m_questPad[hand] && hl2vr_quest_pad.GetBool() )
+		rawFromGrip.SetupMatrixOrgAngles( m_rawFromGrip[hand].GetTranslation(),
+			QAngle( hl2vr_quest_pad_pitch.GetFloat(), 0, 0 ) );
+	else
+		rawFromGrip = m_rawFromGrip[hand];
+	return true;
+}
+
 void CHl2CoopVR::UpdateControllerHand( HL2VRHand_t hand, uint32 deviceIndex, const void *pTrackedPosesPtr )
 {
 	HL2VRHandState_t &state = m_Hands[hand];
@@ -817,8 +969,11 @@ void CHl2CoopVR::UpdateControllerHand( HL2VRHand_t hand, uint32 deviceIndex, con
 	if ( !pose.bDeviceIsConnected || !pose.bPoseIsValid )
 		return;
 
+	if ( m_gripDevice[hand] != deviceIndex )
+		ResolveGrip( hand, deviceIndex );
+
 	state.matPose = OpenVRMatrix34ToSource( pose.mDeviceToAbsoluteTracking );
-	state.matPose.m[2][3] -= hl2vr_eye_height_inches.GetFloat();
+	state.matPose.m[2][3] -= GetEyeHeightSubtractInches();
 	state.vecOrigin = state.matPose.GetTranslation();
 	MatrixAngles( state.matPose.As3x4(), state.angAngles );
 	state.bValid = true;
@@ -872,13 +1027,17 @@ bool CHl2CoopVR::SampleTrackingState( float PlayerGameFov, float fPredictionSeco
 
 	if ( poses[k_unTrackedDeviceIndex_Hmd].bPoseIsValid )
 	{
+		memcpy( m_aLastRawHmdMat, poses[k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking.m, sizeof( m_aLastRawHmdMat ) );
+		m_bHasLastRawHmdMat = true;
 		m_matMideyePose = OpenVRMatrix34ToSource( poses[k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking );
 		m_flRawHmdHeightInches = m_matMideyePose.m[2][3];
 		m_bHasRawHmdHeight = true;
 		// OpenVR Standing universe has Z=0 on the floor (~64in below eyes), whereas
-		// CClientVirtualReality adds GetMideyePose() relative to player EyePosition().
-		// Subtract standing eye height so the camera isn't pushed +64in into the ceiling.
-		m_matMideyePose.m[2][3] -= hl2vr_eye_height_inches.GetFloat();
+		// CClientVirtualReality adds GetMideyePose() relative to player EyePosition() (Z=64in).
+		// Subtract (128 - hl2vr_eye_height_inches):
+		//   at default 64in -> subtracts 64in -> 1:1 true real-world height!
+		//   increasing hl2vr_eye_height_inches (+) raises the camera; decreasing (-) lowers it.
+		m_matMideyePose.m[2][3] -= GetEyeHeightSubtractInches();
 	}
 
 	// Pump SteamVR events each frame so controller driver/binding changes (e.g. Steam Link) take effect
@@ -888,6 +1047,13 @@ bool CHl2CoopVR::SampleTrackingState( float PlayerGameFov, float fPredictionSeco
 		int nMaxEvents = 16;
 		while ( nMaxEvents-- > 0 && m_pVRSystem->PollNextEvent( &vrEvent, sizeof( vrEvent ) ) )
 		{
+			if ( vrEvent.eventType == EVREventType_VREvent_TrackedDeviceActivated ||
+				 vrEvent.eventType == EVREventType_VREvent_TrackedDeviceUpdated )
+			{
+				for ( int i = 0; i < HL2VR_HAND_COUNT; ++i )
+					if ( m_gripDevice[i] == vrEvent.trackedDeviceIndex )
+						m_gripDevice[i] = k_unTrackedDeviceIndexInvalid;
+			}
 		}
 	}
 
@@ -901,7 +1067,14 @@ bool CHl2CoopVR::SampleTrackingState( float PlayerGameFov, float fPredictionSeco
 	return true;
 }
 
-bool CHl2CoopVR::GetWorldHandTransform( HL2VRHand_t hand, const VMatrix &worldFromMidEye, VMatrix &outWorldFromHand ) const
+bool CHl2CoopVR::IsSteamVRDrawingControllers() const
+{
+	// Do not call a newer interface slot through the legacy IVRSystem_022 fallback.
+	return m_bNativeSystemTable && m_pVRSystem && m_pVRSystem->IsSteamVRDrawingControllers &&
+		m_pVRSystem->IsSteamVRDrawingControllers();
+}
+
+bool CHl2CoopVR::GetWorldHandTransform( HL2VRHand_t hand, const VMatrix &worldFromMidEye, VMatrix &outWorldFromHand, bool alignPalm ) const
 {
 	if ( !hl2vr_hand_aim.GetBool() || !m_Hands[hand].bValid )
 		return false;
@@ -909,6 +1082,19 @@ bool CHl2CoopVR::GetWorldHandTransform( HL2VRHand_t hand, const VMatrix &worldFr
 	VMatrix hmdFromPlayspace = m_matMideyePose.InverseTR();
 	VMatrix worldFromPlayspace = worldFromMidEye * hmdFromPlayspace;
 	outWorldFromHand = worldFromPlayspace * m_Hands[hand].matPose;
+
+	// Return the tracked grip before applying either hand's aim correction.
+	if ( !alignPalm )
+		return true;
+
+	if ( hand == HL2VR_HAND_LEFT )
+	{
+		VMatrix correction;
+		correction.SetupMatrixOrgAngles( vec3_origin, QAngle( hl2vr_left_pitch.GetFloat(),
+			hl2vr_left_yaw.GetFloat(), hl2vr_left_roll.GetFloat() ) );
+		outWorldFromHand = outWorldFromHand * correction;
+		return true;
+	}
 
 	// Apply ergonomic weapon grip pitch alignment
 	float pitchOff = hl2vr_hand_pitch_offset.GetFloat();
@@ -1068,6 +1254,7 @@ void CHl2CoopVR::CreateRenderTargets( IMaterialSystem *pMaterialSystem )
 
 	m_nCachedGLFbo[0] = m_nCachedGLFbo[1] = 0;
 	m_nCachedGLTex[0] = m_nCachedGLTex[1] = 0;
+	m_nCachedGLTexFmt[0] = m_nCachedGLTexFmt[1] = 0;
 	m_pCachedEyeRT[0] = m_pCachedEyeRT[1] = NULL;
 
 	const char *rtNames[2] = { "_rt_hl2vr_left", "_rt_hl2vr_right" };
@@ -1076,6 +1263,8 @@ void CHl2CoopVR::CreateRenderTargets( IMaterialSystem *pMaterialSystem )
 		// Use MATERIAL_RT_DEPTH_SEPARATE so materialsystem allocates a native
 		// renderable depth-stencil surface matching the eye RT dimensions in
 		// m_pTextureHandles[1] (works cleanly on both ToGL/OpenGL and D3D9).
+		// Include TEXTUREFLAGS_SRGB so ToGL/D3D9 allocates GL_SRGB8_ALPHA8 and
+		// honors Source shaders' SRGBWriteEnable (prevents dark linear-in-sRGB image).
 		m_EyeColorRT[i].Init( pMaterialSystem->CreateNamedRenderTargetTextureEx2(
 			rtNames[i],
 			(int)m_nRenderWidth,
@@ -1083,7 +1272,7 @@ void CHl2CoopVR::CreateRenderTargets( IMaterialSystem *pMaterialSystem )
 			RT_SIZE_LITERAL,
 			IMAGE_FORMAT_RGBA8888,
 			MATERIAL_RT_DEPTH_SEPARATE,
-			TEXTUREFLAGS_RENDERTARGET | TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT | TEXTUREFLAGS_NOMIP,
+			TEXTUREFLAGS_RENDERTARGET | TEXTUREFLAGS_SRGB | TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT | TEXTUREFLAGS_NOMIP,
 			0 ) );
 	}
 
@@ -1114,15 +1303,355 @@ void CHl2CoopVR::InvalidateGLCache()
 {
 	m_nCachedGLFbo[0] = m_nCachedGLFbo[1] = 0;
 	m_nCachedGLTex[0] = m_nCachedGLTex[1] = 0;
+	m_nCachedGLTexFmt[0] = m_nCachedGLTexFmt[1] = 0;
 	m_pCachedEyeRT[0] = m_pCachedEyeRT[1] = NULL;
 	m_nLastGLFbo[0] = m_nLastGLFbo[1] = 0;
 	m_nLastGLTex[0] = m_nLastGLTex[1] = 0;
 	m_nConsecutiveInvalidTex[0] = m_nConsecutiveInvalidTex[1] = 0;
 }
 
+//-----------------------------------------------------------------------------
+// HL:Alyx-style native 90Hz OpenVR level-transition fade & 3D loading card
+//-----------------------------------------------------------------------------
+static float DistToSegment2D( float px, float py, float ax, float ay, float bx, float by )
+{
+	float vx = bx - ax, vy = by - ay;
+	float wx = px - ax, wy = py - ay;
+	float c1 = vx * wx + vy * wy;
+	if ( c1 <= 0.0f )
+		return sqrtf( wx * wx + wy * wy );
+	float c2 = vx * vx + vy * vy;
+	if ( c2 <= c1 )
+		return sqrtf( ( px - bx ) * ( px - bx ) + ( py - by ) * ( py - by ) );
+	float t = c1 / c2;
+	float dx = px - ( ax + t * vx );
+	float dy = py - ( ay + t * vy );
+	return sqrtf( dx * dx + dy * dy );
+}
+
+static void BlitGlyph5x7( unsigned char *rgba, int w, int h, int x0, int y0, int scale, char ch,
+	unsigned char r, unsigned char g, unsigned char b, unsigned char a )
+{
+	static const struct { char c; unsigned char rows[7]; } kFont[] = {
+		{ 'A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
+		{ 'C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E } },
+		{ 'D', { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E } },
+		{ 'E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } },
+		{ 'F', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 } },
+		{ 'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E } },
+		{ 'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
+		{ 'I', { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+		{ 'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F } },
+		{ 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
+		{ 'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
+		{ 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
+		{ 'R', { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 } },
+		{ 'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },
+		{ 'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
+		{ 'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },
+		{ 'X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 } },
+		{ '2', { 0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F } },
+		{ '-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 } },
+		{ '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },
+	};
+	const unsigned char *rows = NULL;
+	for ( size_t i = 0; i < sizeof( kFont ) / sizeof( kFont[0] ); ++i )
+	{
+		if ( kFont[i].c == ch ) { rows = kFont[i].rows; break; }
+	}
+	if ( !rows )
+		return;
+
+	for ( int ry = 0; ry < 7; ++ry )
+	{
+		for ( int rx = 0; rx < 5; ++rx )
+		{
+			if ( !( rows[ry] & ( 1u << ( 4 - rx ) ) ) )
+				continue;
+			for ( int sy = 0; sy < scale; ++sy )
+			{
+				int py = y0 + ry * scale + sy;
+				if ( py < 0 || py >= h ) continue;
+				for ( int sx = 0; sx < scale; ++sx )
+				{
+					int px = x0 + rx * scale + sx;
+					if ( px < 0 || px >= w ) continue;
+					unsigned char *dst = &rgba[( py * w + px ) * 4];
+					float fa = a / 255.0f;
+					dst[0] = (unsigned char)clamp( dst[0] * ( 1.0f - fa ) + r * fa, 0.0f, 255.0f );
+					dst[1] = (unsigned char)clamp( dst[1] * ( 1.0f - fa ) + g * fa, 0.0f, 255.0f );
+					dst[2] = (unsigned char)clamp( dst[2] * ( 1.0f - fa ) + b * fa, 0.0f, 255.0f );
+					dst[3] = (unsigned char)Max( (int)dst[3], (int)a );
+				}
+			}
+		}
+	}
+}
+
+static void BlitText5x7( unsigned char *rgba, int w, int h, int x0, int y0, int scale, const char *psz,
+	unsigned char r, unsigned char g, unsigned char b, unsigned char a )
+{
+	int x = x0;
+	for ( const char *p = psz; *p; ++p )
+	{
+		if ( *p != ' ' )
+			BlitGlyph5x7( rgba, w, h, x, y0, scale, *p, r, g, b, a );
+		x += 6 * scale;
+	}
+}
+
+void CHl2CoopVR::InitLoadingOverlay()
+{
+	if ( !m_pVROverlay || !m_pVROverlay->CreateOverlay || m_ulLoadingOverlay != 0 )
+		return;
+
+	VROverlayHandle_t hOverlay = 0;
+	EVROverlayError err = m_pVROverlay->CreateOverlay(
+		const_cast<char *>( "hl2coop_vr.loading_card" ),
+		const_cast<char *>( "HL2 Co-op VR Loading" ),
+		&hOverlay );
+	if ( err != EVROverlayError_VROverlayError_None || hOverlay == 0 )
+	{
+		VRLog( "InitLoadingOverlay: CreateOverlay failed (err=%d)", (int)err );
+		return;
+	}
+
+	m_ulLoadingOverlay = (uint64)hOverlay;
+	m_bLoadingOverlayVisible = false;
+
+	if ( m_pVROverlay->SetOverlayWidthInMeters )
+		m_pVROverlay->SetOverlayWidthInMeters( hOverlay, 1.35f );
+	if ( m_pVROverlay->SetOverlayAlpha )
+		m_pVROverlay->SetOverlayAlpha( hOverlay, 0.96f );
+
+	// Generate sleek 768x320 HL:Alyx-inspired glass loading card in memory
+	const int kW = 768;
+	const int kH = 320;
+	unsigned char *buf = (unsigned char *)malloc( kW * kH * 4 );
+	if ( buf )
+	{
+		const float cx = 148.0f, cy = 160.0f;
+		for ( int y = 0; y < kH; ++y )
+		{
+			for ( int x = 0; x < kW; ++x )
+			{
+				// Rounded card SDF
+				float rx = fabsf( (float)x - kW * 0.5f ) - ( kW * 0.5f - 22.0f );
+				float ry = fabsf( (float)y - kH * 0.5f ) - ( kH * 0.5f - 22.0f );
+				float outD = sqrtf( Max( rx, 0.0f ) * Max( rx, 0.0f ) + Max( ry, 0.0f ) * Max( ry, 0.0f ) ) + Min( Max( rx, ry ), 0.0f ) - 18.0f;
+
+				unsigned char *px = &buf[( y * kW + x ) * 4];
+				if ( outD > 1.5f )
+				{
+					px[0] = px[1] = px[2] = px[3] = 0;
+					continue;
+				}
+
+				float cardCov = clamp( 0.5f - outD, 0.0f, 1.0f );
+				float fy = (float)y / (float)kH;
+				float r = 11.0f + 10.0f * ( 1.0f - fy );
+				float g = 16.0f + 14.0f * ( 1.0f - fy );
+				float b = 26.0f + 18.0f * ( 1.0f - fy );
+				float a = 232.0f * cardCov;
+
+				// Subtle radial amber glow behind Lambda emblem
+				float dx = (float)x - cx, dy = (float)y - cy;
+				float distC = sqrtf( dx * dx + dy * dy );
+				float glow = expf( -( distC * distC ) / ( 115.0f * 115.0f ) );
+				r += glow * 52.0f;
+				g += glow * 30.0f;
+				b += glow * 6.0f;
+
+				// Crisp outer cyan-steel border + top/bottom amber accent rails
+				if ( outD > -3.0f )
+				{
+					bool bAccent = ( y < 6 || y > kH - 7 ) && ( x > 28 && x < kW - 28 );
+					r = bAccent ? 255.0f : 72.0f;
+					g = bAccent ? 162.0f : 128.0f;
+					b = bAccent ? 28.0f  : 170.0f;
+					a = 248.0f * cardCov;
+				}
+
+				// Smooth SDF Lambda emblem inside glowing ring
+				float ringD = fabsf( distC - 74.0f ) - 4.0f;
+				float d1 = DistToSegment2D( (float)x, (float)y, cx - 22.0f, cy - 36.0f, cx - 4.0f,  cy - 36.0f );
+				float d2 = DistToSegment2D( (float)x, (float)y, cx - 4.0f,  cy - 36.0f, cx + 26.0f, cy + 40.0f );
+				float d3 = DistToSegment2D( (float)x, (float)y, cx + 26.0f, cy + 40.0f, cx + 40.0f, cy + 34.0f );
+				float d4 = DistToSegment2D( (float)x, (float)y, cx + 4.0f,  cy - 6.0f,  cx - 32.0f, cy + 42.0f );
+				float lamD = Min( Min( d1, d2 ), Min( d3, d4 ) ) - 6.2f;
+				float embD = Min( ringD, lamD );
+				if ( embD < 1.5f )
+				{
+					float cov = clamp( 0.75f - embD * 0.65f, 0.0f, 1.0f );
+					r = r * ( 1.0f - cov ) + 255.0f * cov;
+					g = g * ( 1.0f - cov ) + 166.0f * cov;
+					b = b * ( 1.0f - cov ) + 32.0f  * cov;
+					a = Max( a, 250.0f * cov );
+				}
+
+				// Sleek HL:Alyx-style segmented progress bar (bottom right)
+				if ( x >= 268 && x <= 712 && y >= 232 && y <= 246 )
+				{
+					float t = (float)( x - 268 ) / ( 712.0f - 268.0f );
+					if ( y == 232 || y == 246 || x == 268 || x == 712 )
+					{
+						r = 82.0f; g = 140.0f; b = 182.0f; a = 230.0f;
+					}
+					else if ( ( ( x - 268 ) % 22 ) < 16 )
+					{
+						r = 255.0f * ( 0.45f + 0.55f * ( 1.0f - t ) );
+						g = 158.0f + 56.0f * t;
+						b = 32.0f + 195.0f * t;
+						a = 240.0f;
+					}
+				}
+
+				px[0] = (unsigned char)clamp( r, 0.0f, 255.0f );
+				px[1] = (unsigned char)clamp( g, 0.0f, 255.0f );
+				px[2] = (unsigned char)clamp( b, 0.0f, 255.0f );
+				px[3] = (unsigned char)clamp( a, 0.0f, 255.0f );
+			}
+		}
+
+		// Crisp titles on the right side of the card
+		BlitText5x7( buf, kW, kH, 268, 76,  6, "HALF-LIFE 2", 246, 249, 255, 255 );
+		BlitText5x7( buf, kW, kH, 270, 134, 4, "CO-OP VR",     92, 214, 246, 255 );
+		BlitText5x7( buf, kW, kH, 270, 186, 3, "LOADING NEXT AREA...", 255, 178, 56, 245 );
+
+		if ( m_pVROverlay->SetOverlayRaw )
+		{
+			m_pVROverlay->SetOverlayRaw( hOverlay, buf, kW, kH, 4 );
+		}
+		free( buf );
+	}
+}
+
+void CHl2CoopVR::ShutdownLoadingOverlay()
+{
+	if ( m_pVROverlay && m_ulLoadingOverlay != 0 )
+	{
+		if ( m_pVROverlay->HideOverlay )
+			m_pVROverlay->HideOverlay( (VROverlayHandle_t)m_ulLoadingOverlay );
+		if ( m_pVROverlay->DestroyOverlay )
+			m_pVROverlay->DestroyOverlay( (VROverlayHandle_t)m_ulLoadingOverlay );
+	}
+	m_ulLoadingOverlay = 0;
+	m_bLoadingOverlayVisible = false;
+}
+
+void CHl2CoopVR::ShowLoadingOverlay()
+{
+	if ( !m_pVROverlay || m_ulLoadingOverlay == 0 )
+		return;
+
+	// Place the 3D loading card 2.2m in front of the player's current head yaw in standing space
+	float hx = 0.0f, hy = 1.6f, hz = 0.0f;
+	float fwdX = 0.0f, fwdZ = -1.0f;
+	if ( m_bHasLastRawHmdMat )
+	{
+		hx = m_aLastRawHmdMat[0][3];
+		hy = m_aLastRawHmdMat[1][3];
+		hz = m_aLastRawHmdMat[2][3];
+		// OpenVR HMD forward is -Z column
+		fwdX = -m_aLastRawHmdMat[0][2];
+		fwdZ = -m_aLastRawHmdMat[2][2];
+		float len = sqrtf( fwdX * fwdX + fwdZ * fwdZ );
+		if ( len > 0.01f )
+		{
+			fwdX /= len;
+			fwdZ /= len;
+		}
+		else
+		{
+			fwdX = 0.0f;
+			fwdZ = -1.0f;
+		}
+	}
+
+	// Overlay local +Z faces toward the viewer (-fwd), +X is viewer's right
+	float zX = -fwdX, zZ = -fwdZ;
+	float xX = zZ,    xZ = -zX;
+	const float dist = 2.2f;
+
+	HmdMatrix34_t mat;
+	memset( &mat, 0, sizeof( mat ) );
+	mat.m[0][0] = xX;   mat.m[0][1] = 0.0f; mat.m[0][2] = zX;   mat.m[0][3] = hx + fwdX * dist;
+	mat.m[1][0] = 0.0f; mat.m[1][1] = 1.0f; mat.m[1][2] = 0.0f; mat.m[1][3] = hy - 0.05f;
+	mat.m[2][0] = xZ;   mat.m[2][1] = 0.0f; mat.m[2][2] = zZ;   mat.m[2][3] = hz + fwdZ * dist;
+
+	if ( m_pVROverlay->SetOverlayTransformAbsolute )
+	{
+		m_pVROverlay->SetOverlayTransformAbsolute(
+			(VROverlayHandle_t)m_ulLoadingOverlay,
+			ETrackingUniverseOrigin_TrackingUniverseStanding,
+			&mat );
+	}
+	if ( m_pVROverlay->ShowOverlay )
+	{
+		m_pVROverlay->ShowOverlay( (VROverlayHandle_t)m_ulLoadingOverlay );
+		m_bLoadingOverlayVisible = true;
+	}
+}
+
+void CHl2CoopVR::HideLoadingOverlay()
+{
+	if ( m_pVROverlay && m_ulLoadingOverlay != 0 && m_bLoadingOverlayVisible )
+	{
+		if ( m_pVROverlay->HideOverlay )
+			m_pVROverlay->HideOverlay( (VROverlayHandle_t)m_ulLoadingOverlay );
+	}
+	m_bLoadingOverlayVisible = false;
+}
+
+void CHl2CoopVR::BeginLevelTransition()
+{
+	OnLevelTransition();
+	if ( !m_bActive || !m_pVRCompositor )
+		return;
+
+	m_bInLevelTransition = true;
+	m_bLevelReadyForFadeIn = false;
+	m_nPostLoadStableFrames = 0;
+
+	// Smooth HL:Alyx-style fade-out into SteamVR's 90Hz 3D space with floating Lambda card
+	if ( m_pVRCompositor->FadeToColor )
+		m_pVRCompositor->FadeToColor( 0.45f, 0.02f, 0.03f, 0.05f, 1.0f, false );
+	if ( m_pVRCompositor->FadeGrid )
+		m_pVRCompositor->FadeGrid( 0.45f, true );
+	ShowLoadingOverlay();
+}
+
+void CHl2CoopVR::NotifyLevelLoaded()
+{
+	InvalidateGLCache();
+	m_bLevelReadyForFadeIn = true;
+	m_nPostLoadStableFrames = 0;
+}
+
+void CHl2CoopVR::FinishLevelTransition()
+{
+	if ( !m_bInLevelTransition )
+		return;
+
+	m_bInLevelTransition = false;
+	m_bLevelReadyForFadeIn = false;
+	m_nPostLoadStableFrames = 0;
+
+	HideLoadingOverlay();
+	VRLog( "Transition complete: three stereo frames, submit=%d/%d", m_nLastSubmitErr[0], m_nLastSubmitErr[1] );
+	if ( m_pVRCompositor )
+	{
+		if ( m_pVRCompositor->FadeGrid )
+			m_pVRCompositor->FadeGrid( 0.65f, false );
+		if ( m_pVRCompositor->FadeToColor )
+			m_pVRCompositor->FadeToColor( 0.65f, 0.0f, 0.0f, 0.0f, 0.0f, false );
+	}
+}
+
 void CHl2CoopVR::OnLevelTransition()
 {
 	InvalidateGLCache();
+	HL2VRHands_OnLevelTransition();
 	m_bPosesValidForFrame = false;
 	m_bEyeSubmitted[0] = m_bEyeSubmitted[1] = false;
 	m_nLastSubmitErr[0] = m_nLastSubmitErr[1] = -1;
@@ -1354,6 +1883,14 @@ void CHl2CoopVR::SetShouldForceVRMode()
 	m_bForceVR = true;
 }
 
+float CHl2CoopVR::GetEyeHeightSubtractInches() const
+{
+	// hl2vr_eye_height_inches: 64.0 = 1:1 real-world height (subtracts 64in).
+	// Increasing value raises player height (+), decreasing lowers it (-).
+	float flSetting = clamp( hl2vr_eye_height_inches.GetFloat(), 30.0f, 96.0f );
+	return 128.0f - flSetting;
+}
+
 void CHl2CoopVR::CalibrateHeight()
 {
 	if ( !m_bHasRawHmdHeight )
@@ -1362,10 +1899,13 @@ void CHl2CoopVR::CalibrateHeight()
 		return;
 	}
 
-	float flCalibrated = clamp( m_flRawHmdHeightInches, 24.0f, 96.0f );
+	// Set hl2vr_eye_height_inches so the player's current HMD height maps directly
+	// to Gordon's 64in eye level (matching NPC eye height whether standing or seated).
+	float flCalibrated = clamp( 128.0f - m_flRawHmdHeightInches, 30.0f, 96.0f );
 	hl2vr_eye_height_inches.SetValue( flCalibrated );
-	m_matMideyePose.m[2][3] = m_flRawHmdHeightInches - flCalibrated;
-	Msg( "[HL2CoopVR] Calibrated standing eye height to %.1f inches.\n", flCalibrated );
+	m_matMideyePose.m[2][3] = m_flRawHmdHeightInches - GetEyeHeightSubtractInches();
+	Msg( "[HL2CoopVR] Calibrated height (HMD=%.1fin -> setting=%.1fin, world eye Z=64.0in).\n",
+		m_flRawHmdHeightInches, flCalibrated );
 }
 
 void CHl2CoopVR::PrintStatus() const
@@ -1430,12 +1970,12 @@ public:
 
 	virtual void LevelInitPostEntity() OVERRIDE
 	{
-		g_Hl2CoopVR.InvalidateGLCache();
+		g_Hl2CoopVR.NotifyLevelLoaded();
 	}
 
 	virtual void LevelShutdownPreEntity() OVERRIDE
 	{
-		g_Hl2CoopVR.OnLevelTransition();
+		g_Hl2CoopVR.BeginLevelTransition();
 	}
 };
 

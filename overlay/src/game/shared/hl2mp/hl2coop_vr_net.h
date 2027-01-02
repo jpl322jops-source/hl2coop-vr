@@ -31,7 +31,7 @@ class CCommand;
 #define HL2VR_NET_MAX_HEAD_Z_OFFSET		96.0f
 #define HL2VR_NET_MIN_HAND_Z_OFFSET		-32.0f
 #define HL2VR_NET_MAX_HAND_Z_OFFSET		112.0f
-#define HL2VR_NET_SERVER_MIN_INTERVAL	( 1.0f / 65.0f )
+#define HL2VR_NET_SERVER_MIN_INTERVAL	( 1.0f / 70.0f )
 
 struct HL2VRNetPose_t
 {
@@ -42,6 +42,7 @@ struct HL2VRNetPose_t
 	QAngle	angLeftHandAngles;
 	Vector	vecRightHandOffset;
 	QAngle	angRightHandAngles;
+	int		nGripMask; // bit 0 = left grip held, bit 1 = right grip held (for VR wall climbing)
 };
 
 // Shared validation & command parsing helpers.

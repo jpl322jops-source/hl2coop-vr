@@ -83,6 +83,21 @@ Base SDK commit: `93cc9fd08e7fcf31c91429bedf205f4d369eadea`
 
 ## Playing together (VR + PC)
 
+### Campaign vehicles in VR
+
+Use the same updated build on the host and clients. The standard Quest bindings are listed below. Remapped actions follow the current SteamVR binding and in-game preset.
+
+| Action | Quest default |
+| --- | --- |
+| Enter or leave the driver seat | Right grip (Use) |
+| Drive and steer the airboat or jeep | Left stick |
+| Boost / brake in the jeep | Left stick click / A |
+| Fire or charge the mounted gun when available | Right / left trigger |
+| Rotate the crane / extend or retract the arm | Left stick horizontal / vertical |
+| Drop the magnet or release the load | Either trigger |
+
+While seated, the move stick uses vehicle axes. Looking around does not redirect throttle or steering. Snap turn and weapon cycling resume on foot. Campaign vehicles still have one driver seat.
+
 ### Launch options
 - **VR player (Linux):** `-hl2vr -gl -novid`
 - **Flatscreen PC player (Linux or Windows):** `-novid`

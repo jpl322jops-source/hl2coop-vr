@@ -60,7 +60,15 @@ static ConVar hl2vr_vm_roll( "hl2vr_vm_roll", "0.0", FCVAR_ARCHIVE, "Additive we
 static ConVar hl2vr_show_left_hand( "hl2vr_show_left_hand", "1", FCVAR_ARCHIVE, "Render real 3D 6DoF Left HEV hand." );
 static ConVar hl2vr_show_right_hand( "hl2vr_show_right_hand", "1", FCVAR_ARCHIVE, "Render real 3D 6DoF Right HEV hand." );
 static ConVar hl2vr_hand_scale( "hl2vr_hand_scale", "1.0", FCVAR_ARCHIVE, "Scale factor for 3D VR HEV hands." );
-static ConVar hl2vr_hand_model( "hl2vr_hand_model", "models/weapons/v_hands.mdl", FCVAR_ARCHIVE, "Studio .mdl path containing ValveBiped.Bip01_L_Hand & R_Hand for 6DoF VR hands." );
+static const char *const kHEVGloves = "models/hl2vr_hev/player.mdl";
+static ConVar hl2vr_hand_model( "hl2vr_hand_model", "auto", FCVAR_ARCHIVE, "auto: mounted HL2:VR bare hands before the HEV suit, mounted HEV gloves with suit. Specify a ValveBiped .mdl to override." );
+static ConVar hl2vr_right_pitch( "hl2vr_right_pitch", "0", FCVAR_ARCHIVE, "Free right palm pitch in degrees, independent of weapon aim." );
+static ConVar hl2vr_right_yaw( "hl2vr_right_yaw", "10", FCVAR_ARCHIVE, "Free right palm yaw in degrees; positive turns inward." );
+static ConVar hl2vr_right_roll( "hl2vr_right_roll", "0", FCVAR_ARCHIVE, "Free right palm roll in degrees." );
+static ConVar hl2vr_palm_forward( "hl2vr_palm_forward", "0", FCVAR_ARCHIVE, "Free palm forward trim in inches." );
+static ConVar hl2vr_palm_outward( "hl2vr_palm_outward", "0.55", FCVAR_ARCHIVE, "Free wrist offset from grip toward the back of each hand, inches." );
+static ConVar hl2vr_palm_up( "hl2vr_palm_up", "0", FCVAR_ARCHIVE, "Free palm height trim in inches." );
+static ConVar hl2vr_free_hand_scale( "hl2vr_free_hand_scale", "0.94", FCVAR_ARCHIVE, "Size multiplier for free hands only, leaving weapon sights and grip fixed." );
 
 //-----------------------------------------------------------------------------
 // Per-weapon articulated right-hand grip poses (Half-Life: Alyx / HL2:VR style)
@@ -701,6 +709,90 @@ static const float s_qHandsClose[2][5][3][4] =
 };
 
 //-----------------------------------------------------------------------------
+// Controller-space palm adjustments. Keep the weapon, muzzle and optics fixed.
+// Bend the middle joints around the front edge before curling the fingertips.
+enum GripShape { GRIP_TRIGGER, GRIP_SHAFT, GRIP_ROUND, GRIP_BOX };
+struct GripFit
+{
+	const char *name;
+	GripShape shape;
+	float x, y, z, pitch;
+	float bend;
+	float indexPitch; // Degrees at the knuckle, positive raises the fingertip.
+};
+
+static const GripFit *FindGripFit( const HL2VRWeaponProfile_t &profile )
+{
+	static const GripFit fits[] = {
+		//                            X      Y      Z    pitch   extra curl   index lift
+		{ "weapon_pistol", GRIP_TRIGGER, -0.34f, 0.08f,-0.91f,  1.f, 0.00f, 0.f },
+		{ "weapon_alyxgun",GRIP_TRIGGER, -0.18f, 0.10f,-0.35f,  0.f, 0.00f, 0.f },
+		{ "weapon_357",    GRIP_TRIGGER, -0.09f, 0.08f, 0.12f,  1.f, 0.04f, -4.f },
+		{ "weapon_smg1",   GRIP_TRIGGER,  0.15f, 0.06f, 0.30f,  0.f,-0.02f, 10.f },
+		{ "weapon_ar2",    GRIP_TRIGGER, -0.18f, 0.10f, 0.26f, -3.f, 0.02f, 8.f },
+		{ "weapon_shotgun",GRIP_TRIGGER, -0.24f, 0.07f,-0.66f,  0.f, 0.00f, -7.f },
+		{ "weapon_crossbow",GRIP_TRIGGER,-0.27f, 0.14f,-0.90f,  0.f, 0.02f, 0.f },
+		{ "weapon_rpg",    GRIP_TRIGGER, -0.18f, 0.19f,-0.75f,  0.f, 0.01f, 0.f },
+		{ "weapon_physcannon",GRIP_SHAFT,-0.50f, 0.35f,-0.77f, 70.f,-0.04f, 0.f },
+		{ "weapon_gravitygun",GRIP_SHAFT,-0.50f, 0.35f,-0.77f, 70.f,-0.04f, 0.f },
+		{ "weapon_stunstick", GRIP_SHAFT,-1.81f, 0.13f,-0.26f, 14.f, 0.00f, 0.f },
+		{ "weapon_crowbar",   GRIP_SHAFT,-0.12f, 0.00f, 0.00f,  0.f, 0.02f, 0.f },
+		{ "weapon_frag",      GRIP_ROUND, 0.50f,-0.32f, 0.12f,  0.f, 0.00f, 0.f },
+		{ "weapon_slam",      GRIP_BOX,   3.72f,-2.62f, 0.00f,  0.f, 0.00f, 0.f }
+	};
+	for ( int i = 0; i < ARRAYSIZE( fits ); ++i )
+		if ( profile.pszName && !V_stricmp( profile.pszName, fits[i].name ) )
+			return &fits[i];
+	return NULL;
+}
+
+static float GripJointCurl( const GripFit &fit, int finger, int segment, float curl )
+{
+	if ( finger == 0 )
+		return fit.shape == GRIP_BOX ? curl + 0.22f : curl;
+	if ( finger == 1 && fit.shape == GRIP_TRIGGER )
+	{
+		// Keep the first phalanx outside the guard as the tip approaches the trigger.
+		const float weight[] = { 0.63f, 1.23f, 0.72f };
+		return curl * weight[segment];
+	}
+	// Rows: index to pinky. Columns: MCP, PIP and DIP.
+	static const float handle[4][3] = {
+		{ .45f,.69f,.41f }, { .39f,.67f,.40f },
+		{ .43f,.74f,.41f }, { .50f,.62f,.26f }
+	};
+	static const float shaft[4][3] = {
+		{ .54f,.80f,.49f }, { .56f,.78f,.44f },
+		{ .59f,.84f,.44f }, { .63f,.80f,.37f }
+	};
+	static const float cup[4][3] = {
+		{ .21f,.48f,.35f }, { .22f,.47f,.34f },
+		{ .25f,.54f,.36f }, { .31f,.54f,.34f }
+	};
+	static const float box[4][3] = {
+		{ .16f,.48f,.43f }, { .17f,.51f,.44f },
+		{ .21f,.58f,.46f }, { .25f,.55f,.38f }
+	};
+	const float (*pose)[3] = fit.shape == GRIP_SHAFT ? shaft :
+		fit.shape == GRIP_ROUND ? cup : fit.shape == GRIP_BOX ? box : handle;
+	const float squeeze = finger == 1 ? ( curl - 0.45f ) * 0.18f : ( curl - 0.4f ) * 0.12f;
+	return pose[finger-1][segment] + fit.bend + squeeze;
+}
+
+// Open animation spreads and hyperextends the digits. Rest between the animation
+// endpoints, and limit distal flexion to avoid curling tips back through the palm.
+// Keep a pointing index straight when the other fingers hold the grip.
+static float FreeHandJointCurl( int finger, int segment, float input, float grip )
+{
+	static const float rest[5] = { 0.15f, 0.13f, 0.18f, 0.21f, 0.24f };
+	static const float maxCurl[3] = { 0.91f, 0.83f, 0.56f };
+	float relaxed = rest[finger];
+	if ( finger == 1 )
+		relaxed *= 1.0f - clamp( grip, 0.0f, 1.0f );
+	const float closed = finger == 0 ? 0.87f : maxCurl[segment];
+	return relaxed + ( closed - relaxed ) * clamp( input, 0.0f, 1.0f );
+}
+
 // Real 3D Bone-Isolated HEV Hand Renderable (models/weapons/v_hands.mdl)
 //
 // Isolates ValveBiped.Bip01_L_Hand (or R_Hand) + its 15 articulated finger
@@ -717,6 +809,8 @@ public:
 		, m_flScale( 1.0f )
 		, m_flThumbRollDeg( 0.0f )
 		, m_flFingerSpreadDeg( 0.0f )
+		, m_pGripFit( NULL )
+		, m_bFreeHand( true )
 	{
 		m_vecOrigin.Init();
 		m_angAngles.Init();
@@ -731,7 +825,7 @@ public:
 		float flScale,
 		const HL2VRFingerCurl_t &fingerCurl,
 		float flThumbRollDeg,
-		float flFingerSpreadDeg )
+		float flFingerSpreadDeg, const GripFit *pFit, bool bFreeHand = true )
 	{
 		m_pModel = pModel;
 		m_eHand = eHand;
@@ -740,6 +834,8 @@ public:
 		m_FingerCurl = fingerCurl;
 		m_flThumbRollDeg = flThumbRollDeg;
 		m_flFingerSpreadDeg = flFingerSpreadDeg;
+		m_pGripFit = pFit;
+		m_bFreeHand = bFreeHand;
 		MatrixAngles( m_matHandBone, m_angAngles, m_vecOrigin );
 	}
 
@@ -805,6 +901,11 @@ public:
 			return true;
 		}
 
+		// The mounted HEV mesh weights its cuff to the forearm. Retain the
+		// bind offset from this wrist without drawing the opposite sleeve.
+		const int cuff = !V_stricmp( modelinfo->GetModelName( m_pModel ), kHEVGloves )
+			? pHdr->pBone( nHandBone )->parent : -1;
+
 		// Degenerate zero-scale matrix placed right at the wrist collapses torso/arms/other hand cleanly
 		matrix3x4_t matZero;
 		memset( &matZero, 0, sizeof( matZero ) );
@@ -857,6 +958,10 @@ public:
 						case 4: c = m_FingerCurl.flPinky;  break;
 						default: break;
 						}
+						if ( m_pGripFit )
+							c = GripJointCurl( *m_pGripFit, nFinger, nSeg, c );
+						else if ( m_bFreeHand )
+							c = FreeHandJointCurl( nFinger, nSeg, c, m_FingerCurl.flMiddle );
 						c = clamp( c, 0.0f, 1.0f );
 
 						const int hIdx = ( m_eHand == HL2VR_HAND_LEFT ) ? 0 : 1;
@@ -883,6 +988,8 @@ public:
 							else if ( nFinger == 4 ) flSpreadWeight = -1.0f;
 							flExtraPitchDeg = m_flFingerSpreadDeg * flSpreadWeight * ( -flSide );
 						}
+						if ( m_pGripFit && nFinger == 1 && nSeg == 0 )
+							flExtraPitchDeg += m_pGripFit->indexPitch;
 					}
 				}
 
@@ -903,6 +1010,14 @@ public:
 					ConcatTransforms( pBoneToWorldOut[pBone->parent], matLocal, pBoneToWorldOut[i] );
 				}
 			}
+			else if ( i == cuff )
+			{
+				const mstudiobone_t *wrist = pHdr->pBone( nHandBone );
+				matrix3x4_t local, inverse;
+				QuaternionMatrix( wrist->quat, wrist->pos, local );
+				MatrixInvert( local, inverse );
+				ConcatTransforms( m_matHandBone, inverse, pBoneToWorldOut[i] );
+			}
 			else
 			{
 				pBoneToWorldOut[i] = matZero;
@@ -922,6 +1037,8 @@ private:
 	HL2VRFingerCurl_t m_FingerCurl;
 	float m_flThumbRollDeg;
 	float m_flFingerSpreadDeg;
+	const GripFit *m_pGripFit;
+	bool m_bFreeHand;
 };
 
 static CVRHEVHandRenderable s_VRHandRenderable[2];
@@ -951,8 +1068,8 @@ static void ComputeRightHandFingerPose(
 		const HL2VRWeaponProfile_t &prof = FindWeaponProfile( pWeapon );
 		const HL2VRHandGripPose_t &gp = prof.gripPose;
 
-		// Thumb wraps around grip side/top while still flexing subtly with thumb touch/press
-		targetCurl.flThumb = clamp( gp.flThumbBase + ( raw.flThumb - 0.5f ) * 0.24f, Max( 0.0f, gp.flThumbBase - 0.12f ), 1.0f );
+		// The profile is the contact pose. Thumb input can relax it slightly.
+		targetCurl.flThumb = gp.flThumbBase - 0.025f * ( 1.0f - clamp( raw.flThumb, 0.0f, 1.0f ) );
 		flTargetThumbRoll = gp.flThumbRollDeg;
 		flTargetSpread = gp.flFingerSpreadDeg;
 
@@ -981,12 +1098,13 @@ static void ComputeRightHandFingerPose(
 			targetCurl.flIndex = clamp( gp.flIndexRest + ( gp.flIndexPull - gp.flIndexRest ) * trigExtra, 0.0f, 1.0f );
 		}
 
-		// Middle, Ring, Pinky stay wrapped firmly around the handle (never floating open!),
-		// tightening further when squeezing Quest analog grip or pulling trigger on throwables/melee
-		const float flSqueezeBoost = gp.bLiveTriggerIndex ? 0.0f : ( clamp( raw.flIndex, 0.0f, 1.0f ) * 0.18f );
-		targetCurl.flMiddle = clamp( gp.flMiddleBase + clamp( raw.flMiddle, 0.0f, 1.0f ) * ( 1.0f - gp.flMiddleBase ) + flSqueezeBoost, gp.flMiddleBase, 1.0f );
-		targetCurl.flRing   = clamp( gp.flRingBase   + clamp( raw.flRing,   0.0f, 1.0f ) * ( 1.0f - gp.flRingBase   ) + flSqueezeBoost, gp.flRingBase,   1.0f );
-		targetCurl.flPinky  = clamp( gp.flPinkyBase  + clamp( raw.flPinky,  0.0f, 1.0f ) * ( 1.0f - gp.flPinkyBase  ) + flSqueezeBoost, gp.flPinkyBase,  1.0f );
+		// Keep the fingers on the handle even when the grip doubles as Use.
+		// A squeeze takes up the small resting clearance, never closes through the grip.
+		const float flTension = gp.bLiveTriggerIndex ? 0.0f : clamp( raw.flIndex, 0.0f, 1.0f );
+		const float flSlack = 0.018f * ( 1.0f - flTension );
+		targetCurl.flMiddle = gp.flMiddleBase - flSlack * ( 1.0f - clamp( raw.flMiddle, 0.0f, 1.0f ) );
+		targetCurl.flRing = gp.flRingBase - flSlack * ( 1.0f - clamp( raw.flRing, 0.0f, 1.0f ) );
+		targetCurl.flPinky = gp.flPinkyBase - flSlack * ( 1.0f - clamp( raw.flPinky, 0.0f, 1.0f ) );
 	}
 
 	// Smoothly transition between weapons / armed <-> unarmed / menu once per frame (~16/s)
@@ -1019,6 +1137,56 @@ static void ComputeRightHandFingerPose(
 	outSpreadDeg = s_flSmoothedRightSpread;
 }
 
+// Cache only availability, never a studio pointer across level loads.
+static int s_nMountedBareHands = -1;
+static bool s_bMountedHEV = false;
+static char s_szLastHandModel[MAX_PATH] = {};
+static const model_t *GetVRHandModel()
+{
+	const char *path = hl2vr_hand_model.GetString();
+	const char *stock = "models/weapons/v_hands.mdl";
+	if ( !path || !path[0] || !V_stricmp( path, "auto" ) )
+	{
+		if ( s_nMountedBareHands < 0 && filesystem )
+		{
+			// Use a private alias. The base game already owns models/player.mdl.
+			s_bMountedHEV = filesystem->FileExists( kHEVGloves, "GAME" )
+				&& filesystem->FileExists( "models/hl2vr_hev/player.vvd", "GAME" )
+				&& filesystem->FileExists( "models/hl2vr_hev/player.dx90.vtx", "GAME" )
+				&& filesystem->FileExists( "materials/models/player/player.vmt", "GAME" )
+				&& filesystem->FileExists( "materials/models/player/player_diffuse.vtf", "GAME" )
+				&& filesystem->FileExists( "materials/models/player/player_normal.vtf", "GAME" );
+			s_nMountedBareHands = filesystem->FileExists( "models/player_alt.mdl", "GAME" )
+				&& filesystem->FileExists( "models/player_alt.vvd", "GAME" )
+				&& filesystem->FileExists( "models/player_alt.dx90.vtx", "GAME" )
+				&& filesystem->FileExists( "materials/models/player/player_alt.vmt", "GAME" )
+				&& filesystem->FileExists( "materials/models/player/player_alt.vtf", "GAME" );
+		}
+		C_BasePlayer *player = C_BasePlayer::GetLocalPlayer();
+		if ( player && player->IsSuitEquipped() )
+			path = s_bMountedHEV ? kHEVGloves : stock;
+		else
+			path = player && s_nMountedBareHands == 1 ? "models/player_alt.mdl" : stock;
+	}
+
+	const model_t *model = modelinfo->FindOrLoadModel( path );
+	if ( !model || modelinfo->GetModelType( model ) != mod_studio ||
+		!V_stricmp( modelinfo->GetModelName( model ), "models/error.mdl" ) )
+		model = modelinfo->FindOrLoadModel( stock );
+	if ( model && modelinfo->GetModelType( model ) == mod_studio )
+	{
+		const char *actual = modelinfo->GetModelName( model );
+		if ( actual && V_stricmp( actual, s_szLastHandModel ) )
+		{
+			V_strncpy( s_szLastHandModel, actual, sizeof( s_szLastHandModel ) );
+			C_BasePlayer *local = C_BasePlayer::GetLocalPlayer();
+			Msg( "[HL2VR] Hand model: %s (selected=%s, mounted=%d, suit=%d)\n",
+				s_szLastHandModel, path, s_nMountedBareHands, local ? (int)local->IsSuitEquipped() : -1 );
+		}
+	}
+	return model;
+}
+
 static void DrawRealHEVHand(
 	HL2VRHand_t hand,
 	const VMatrix &worldFromHand,
@@ -1027,7 +1195,8 @@ static void DrawRealHEVHand(
 	const matrix3x4_t *pOverrideHandBoneMat = NULL,
 	matrix3x4_t *pOutHandBoneMat = NULL )
 {
-	const float flScale = clamp( hl2vr_hand_scale.GetFloat(), 0.5f, 2.0f );
+	const float freeScale = bHoldingWeapon ? 1.0f : clamp( hl2vr_free_hand_scale.GetFloat(), 0.7f, 1.3f );
+	const float flScale = clamp( hl2vr_hand_scale.GetFloat() * freeScale, 0.5f, 2.0f );
 	matrix3x4_t matHandBone;
 	if ( pOverrideHandBoneMat )
 	{
@@ -1035,7 +1204,13 @@ static void DrawRealHEVHand(
 	}
 	else
 	{
-		BuildValveBipedHandMatrix( hand, worldFromHand, flScale, matHandBone );
+		// At the centre of player_alt's palm the skin spans roughly -1.65..+0.57
+		// along bone Y. Centre the volume on the grip, mirroring the wrist offset.
+		const float side = hand == HL2VR_HAND_LEFT ? 1.0f : -1.0f;
+		VMatrix trim;
+		trim.SetupMatrixOrgAngles( Vector( hl2vr_palm_forward.GetFloat(),
+			side * hl2vr_palm_outward.GetFloat() * flScale, hl2vr_palm_up.GetFloat() ), vec3_angle );
+		BuildValveBipedHandMatrix( hand, worldFromHand * trim, flScale, matHandBone );
 	}
 	if ( pOutHandBoneMat )
 	{
@@ -1045,15 +1220,7 @@ static void DrawRealHEVHand(
 	if ( !modelinfo || !modelrender )
 		return;
 
-	const char *pszPath = hl2vr_hand_model.GetString();
-	if ( !pszPath || !pszPath[0] )
-		pszPath = "models/weapons/v_hands.mdl";
-
-	const model_t *pModel = modelinfo->FindOrLoadModel( pszPath );
-	if ( !pModel || modelinfo->GetModelType( pModel ) != mod_studio )
-	{
-		pModel = modelinfo->FindOrLoadModel( "models/weapons/v_hands.mdl" );
-	}
+	const model_t *pModel = GetVRHandModel();
 	if ( !pModel || modelinfo->GetModelType( pModel ) != mod_studio )
 		return;
 
@@ -1072,7 +1239,23 @@ static void DrawRealHEVHand(
 	}
 
 	int idx = ( hand == HL2VR_HAND_LEFT ) ? 0 : 1;
-	s_VRHandRenderable[idx].SetState( pModel, hand, matHandBone, flScale, fingerCurl, flThumbRollDeg, flSpreadDeg );
+	const GripFit *fit = hand == HL2VR_HAND_RIGHT && bHoldingWeapon && pWeapon && hl2vr_weapon_hand_pose.GetBool()
+		? FindGripFit( FindWeaponProfile( pWeapon ) ) : NULL;
+	if ( fit )
+	{
+		// Right wrist basis is rolled 180 degrees. Rotate about the palm, not the wrist.
+		const Vector pivot( 3.9f, -1.5f, 0.0f );
+		matrix3x4_t local, seated;
+		// Keep the wrist neutral for the SLAM and hold the outer corner.
+		const QAngle seatAngles( -fit->pitch, 0, 0 );
+		AngleMatrix( seatAngles, local );
+		Vector rotated;
+		VectorRotate( pivot, local, rotated );
+		MatrixSetColumn( pivot - rotated + Vector( fit->x, -fit->y, -fit->z ), 3, local );
+		ConcatTransforms( matHandBone, local, seated );
+		matHandBone = seated;
+	}
+	s_VRHandRenderable[idx].SetState( pModel, hand, matHandBone, flScale, fingerCurl, flThumbRollDeg, flSpreadDeg, fit, !bHoldingWeapon );
 
 	ModelRenderInfo_t info;
 	info.flags = STUDIO_RENDER;
@@ -1513,6 +1696,11 @@ static bool PrepareVRWorldModelWeapon(
 
 	const float flHandScale = clamp( hl2vr_hand_scale.GetFloat(), 0.5f, 2.0f );
 
+	// Apply recoil once about the wrist so the relative grip stays rigid.
+	VMatrix matRecoil;
+	matRecoil.SetupMatrixOrgAngles( Vector( -s_flWeaponRecoil * 0.85f, 0.0f, 0.0f ), QAngle( -s_flWeaponRecoil * 4.5f, 0.0f, 0.0f ) );
+	const VMatrix matRecoilWorld = worldFromRightHand * matRecoil;
+
 	// Priority 1: Optional HD 360-degree HL2:VR Mod weapon models (models/weapons/vr_*.mdl)
 	// mounted from AppID 658920, aligned via their exact "grip" attachment into the curled right HEV palm.
 	if ( hl2vr_use_hl2vr_models.GetBool() && prof.pszHL2VRModel && prof.pszHL2VRModel[0]
@@ -1529,17 +1717,17 @@ static bool PrepareVRWorldModelWeapon(
 			MatrixInvert( matGripInModel, matModelFromGrip );
 
 			const Vector vecGripPos(
-				prof.vecHL2VRGripOffset.x + hl2vr_vm_offset_x.GetFloat() - s_flWeaponRecoil * 0.85f,
+				prof.vecHL2VRGripOffset.x + hl2vr_vm_offset_x.GetFloat(),
 				prof.vecHL2VRGripOffset.y + hl2vr_vm_offset_y.GetFloat(),
 				prof.vecHL2VRGripOffset.z + hl2vr_vm_offset_z.GetFloat() );
 			const QAngle angGripRot(
-				prof.angHL2VROffset.x + hl2vr_vm_pitch.GetFloat() - s_flWeaponRecoil * 4.5f,
+				prof.angHL2VROffset.x + hl2vr_vm_pitch.GetFloat(),
 				prof.angHL2VROffset.y + hl2vr_vm_yaw.GetFloat(),
 				prof.angHL2VROffset.z + hl2vr_vm_roll.GetFloat() );
 
 			VMatrix matLocalGrip;
 			matLocalGrip.SetupMatrixOrgAngles( vecGripPos, angGripRot );
-			VMatrix matWorldFromGrip = worldFromRightHand * matLocalGrip;
+			VMatrix matWorldFromGrip = matRecoilWorld * matLocalGrip;
 
 			ConcatTransforms( matWorldFromGrip.As3x4(), matModelFromGrip, outPrep.matTarget );
 
@@ -1563,11 +1751,7 @@ static bool PrepareVRWorldModelWeapon(
 				s_vecCachedScopeUp = vUp;
 			}
 
-			// Apply matching subtle recoil kick to right HEV hand so fingers stay glued on the HD grip
-			VMatrix matRecoilHand;
-			matRecoilHand.SetupMatrixOrgAngles( Vector( -s_flWeaponRecoil * 0.85f, 0.0f, 0.0f ), QAngle( -s_flWeaponRecoil * 4.5f, 0.0f, 0.0f ) );
-			VMatrix matAdjustedHand = worldFromRightHand * matRecoilHand;
-			BuildValveBipedHandMatrix( HL2VR_HAND_RIGHT, matAdjustedHand, flHandScale, outPrep.matSeatedHandBone );
+			BuildValveBipedHandMatrix( HL2VR_HAND_RIGHT, matRecoilWorld, flHandScale, outPrep.matSeatedHandBone );
 
 			outPrep.pModel = pHDModel;
 			outPrep.bUseRHandBoneSnap = false;
@@ -1640,11 +1824,11 @@ static bool PrepareVRWorldModelWeapon(
 
 	// Apply live user ConVar offsets + subtle recoil kickback in controller space
 	const Vector vecUserPos(
-		vecBasePos.x + hl2vr_vm_offset_x.GetFloat() - s_flWeaponRecoil * 0.85f,
+		vecBasePos.x + hl2vr_vm_offset_x.GetFloat(),
 		vecBasePos.y + hl2vr_vm_offset_y.GetFloat(),
 		vecBasePos.z + hl2vr_vm_offset_z.GetFloat() );
 	const QAngle angUserRot(
-		angBaseRot.x + hl2vr_vm_pitch.GetFloat() - s_flWeaponRecoil * 4.5f,
+		angBaseRot.x + hl2vr_vm_pitch.GetFloat(),
 		angBaseRot.y + hl2vr_vm_yaw.GetFloat(),
 		angBaseRot.z + hl2vr_vm_roll.GetFloat() );
 
@@ -1653,7 +1837,7 @@ static bool PrepareVRWorldModelWeapon(
 		// Compute shared ValveBiped.Bip01_R_Hand matrix so BOTH weapon and Right HEV glove stay locked 1:1
 		VMatrix matCtrlTweak;
 		matCtrlTweak.SetupMatrixOrgAngles( vecUserPos, angUserRot );
-		VMatrix matAdjustedHand = worldFromRightHand * matCtrlTweak;
+		VMatrix matAdjustedHand = matRecoilWorld * matCtrlTweak;
 		BuildValveBipedHandMatrix( HL2VR_HAND_RIGHT, matAdjustedHand, flHandScale, outPrep.matTarget );
 
 		// Apply optional fine hand-to-handle seating offset (keeps palm flush against SMG/AR2/Shotgun/RPG grips)
@@ -1675,13 +1859,10 @@ static bool PrepareVRWorldModelWeapon(
 		// Root-bone w_*.mdl: orient model-space geometry directly into curled right HEV palm pocket
 		VMatrix matLocal;
 		matLocal.SetupMatrixOrgAngles( vecUserPos, angUserRot );
-		VMatrix matWorld = worldFromRightHand * matLocal;
+		VMatrix matWorld = matRecoilWorld * matLocal;
 		outPrep.matTarget = matWorld.As3x4();
 
-		VMatrix matRecoilHand;
-		matRecoilHand.SetupMatrixOrgAngles( Vector( -s_flWeaponRecoil * 0.85f, 0.0f, 0.0f ), QAngle( -s_flWeaponRecoil * 4.5f, 0.0f, 0.0f ) );
-		VMatrix matAdjustedHand = worldFromRightHand * matRecoilHand;
-		BuildValveBipedHandMatrix( HL2VR_HAND_RIGHT, matAdjustedHand, flHandScale, outPrep.matSeatedHandBone );
+		BuildValveBipedHandMatrix( HL2VR_HAND_RIGHT, matRecoilWorld, flHandScale, outPrep.matSeatedHandBone );
 	}
 
 	outPrep.pModel = pModel;
@@ -1966,19 +2147,77 @@ static void RenderLaserBeamAndDot(
 //-----------------------------------------------------------------------------
 // 3. Main 3D Render Entry Point: Real 3D HEV Hands + 360-deg w_*.mdl + Menu Laser
 //-----------------------------------------------------------------------------
+void HL2VRHands_OnLevelTransition()
+{
+	s_nMountedBareHands = -1;
+	s_bMountedHEV = false;
+	s_szLastHandModel[0] = 0;
+	s_bCachedWeaponMuzzleValid = false;
+	s_nCachedWeaponMuzzleFrame = -1;
+	s_nCachedWeaponAttCount = 0;
+	s_nCachedWeaponAttFrame = -1;
+	s_bCachedScopeAttValid = false;
+	s_nCachedScopeAttFrame = -1;
+	s_bSmoothedRightPoseInit = false;
+	s_nLastRightPoseFrame = -1;
+	s_flWeaponRecoil = 0.0f;
+	s_flLastWeaponAttackTime = 0.0f;
+	s_nLastRecoilFrame = -1;
+
+	matrix3x4_t matId;
+	SetIdentityMatrix( matId );
+	HL2VRFingerCurl_t zeroCurl;
+	memset( &zeroCurl, 0, sizeof( zeroCurl ) );
+	s_VRHandRenderable[0].SetState( NULL, HL2VR_HAND_LEFT, matId, 1.0f, zeroCurl, 0.0f, 0.0f, NULL );
+	s_VRHandRenderable[1].SetState( NULL, HL2VR_HAND_RIGHT, matId, 1.0f, zeroCurl, 0.0f, 0.0f, NULL );
+	s_VRWorldWeaponRenderable.SetState( NULL, matId, false, -1 );
+	s_VRWeaponSubpartRenderable.SetState( NULL, NULL );
+}
+
+//-----------------------------------------------------------------------------
+// OpenVR's tracked origin can be several inches away from the physical grip.
+// Apply the runtime component before local palm calibration, never to the aim ray.
+static void DrawFreeHand( HL2VRHand_t hand, const VMatrix &worldFromMidEye )
+{
+	VMatrix worldFromRaw;
+	if ( !g_Hl2CoopVR.GetWorldHandTransform( hand, worldFromMidEye, worldFromRaw, false ) )
+		return;
+
+	VMatrix correction;
+	if ( hand == HL2VR_HAND_LEFT )
+	{
+		VMatrix aligned;
+		if ( !g_Hl2CoopVR.GetWorldHandTransform( hand, worldFromMidEye, aligned ) )
+			return;
+		correction = worldFromRaw.InverseTR() * aligned;
+		correction.SetTranslation( vec3_origin );
+	}
+	else
+	{
+		correction.SetupMatrixOrgAngles( vec3_origin, QAngle( hl2vr_right_pitch.GetFloat(),
+			hl2vr_right_yaw.GetFloat(), hl2vr_right_roll.GetFloat() ) );
+	}
+
+	VMatrix rawFromGrip;
+	if ( !g_Hl2CoopVR.GetGripTransform( hand, rawFromGrip ) )
+		rawFromGrip.Identity();
+	DrawRealHEVHand( hand, worldFromRaw * rawFromGrip * correction, NULL, false );
+}
+
 void RenderVRHandsAndLaser(
 	const CViewSetup &view,
 	const VMatrix &worldFromMidEye,
 	bool bMenuPointerActive,
 	const Vector &menuHitPos )
 {
-	if ( !UseVR() || !materials )
+	if ( !UseVR() || !materials || g_Hl2CoopVR.IsSteamVRDrawingControllers() )
 		return;
 
 	const bool bInGame = ( engine && engine->IsInGame() );
 	C_BasePlayer *pPlayer = bInGame ? C_BasePlayer::GetLocalPlayer() : NULL;
-	C_BaseCombatWeapon *pWeapon = ( pPlayer && pPlayer->IsAlive() ) ? pPlayer->GetActiveWeapon() : NULL;
-	const bool bRenderWorldWeapon = ( bInGame && pWeapon != NULL && !bMenuPointerActive && hl2vr_worldmodel_weapons.GetBool() );
+	C_BaseCombatWeapon *pWeapon = ( pPlayer && pPlayer->IsAlive() && !pPlayer->GetVehicle() ) ? pPlayer->GetActiveWeapon() : NULL;
+	const bool bHoldingUseProp = ( pPlayer != NULL && ( pPlayer->m_Local.m_iHideHUD & HIDEHUD_WEAPONSELECTION ) != 0 );
+	const bool bRenderWorldWeapon = ( bInGame && pWeapon != NULL && !bHoldingUseProp && !bMenuPointerActive && hl2vr_worldmodel_weapons.GetBool() );
 
 	CMatRenderContextPtr pRenderContext( materials );
 
@@ -1986,15 +2225,8 @@ void RenderVRHandsAndLaser(
 	pRenderContext->PushMatrix();
 	pRenderContext->LoadIdentity();
 
-	// 1) Separate Real 3D 6DoF Left HEV Hand (models/weapons/v_hands.mdl)
 	if ( hl2vr_show_left_hand.GetBool() )
-	{
-		VMatrix matWorldLeftHand;
-		if ( g_Hl2CoopVR.GetWorldHandTransform( HL2VR_HAND_LEFT, worldFromMidEye, matWorldLeftHand ) )
-		{
-			DrawRealHEVHand( HL2VR_HAND_LEFT, matWorldLeftHand, NULL, false );
-		}
-	}
+		DrawFreeHand( HL2VR_HAND_LEFT, worldFromMidEye );
 
 	// 2) Real 3D 6DoF Right HEV Hand + Full 360-degree Active Weapon + Menu Laser Pointer
 	VMatrix matWorldRightHand;
@@ -2005,11 +2237,12 @@ void RenderVRHandsAndLaser(
 
 		// Lock the Right HEV hand to the exact seated ValveBiped.Bip01_R_Hand matrix (including recoil
 		// and fine handle seating) so wrapped fingers and palm stay glued onto the grip with zero gap.
-		const matrix3x4_t *pSharedHandMat = bHasPreparedWeapon ? &prepWeapon.matSeatedHandBone : NULL;
-
 		if ( hl2vr_show_right_hand.GetBool() )
 		{
-			DrawRealHEVHand( HL2VR_HAND_RIGHT, matWorldRightHand, pWeapon, bHasPreparedWeapon, pSharedHandMat );
+			if ( bHasPreparedWeapon )
+				DrawRealHEVHand( HL2VR_HAND_RIGHT, matWorldRightHand, pWeapon, true, &prepWeapon.matSeatedHandBone );
+			else
+				DrawFreeHand( HL2VR_HAND_RIGHT, worldFromMidEye );
 		}
 
 		if ( bHasPreparedWeapon )

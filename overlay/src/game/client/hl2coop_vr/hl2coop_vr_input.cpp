@@ -51,9 +51,21 @@ CHl2CoopVRInput g_Hl2CoopVRInput;
 static ConVar hl2vr_snap_turn( "hl2vr_snap_turn", "1", FCVAR_ARCHIVE, "1 = snap turn on right thumbstick (default), 0 = smooth turn." );
 static ConVar hl2vr_snap_turn_angle( "hl2vr_snap_turn_angle", "45.0", FCVAR_ARCHIVE, "Snap turn angle in degrees when hl2vr_snap_turn is 1." );
 static ConVar hl2vr_binding_preset( "hl2vr_binding_preset", "0", FCVAR_ARCHIVE, "VR controller preset: 0 = Quest Standard, 1 = Swap Jump/Duck, 2 = Swap Grip Use/Sprint, 3 = Left-Handed Swap." );
+// Custom per-action physical controller button bindings (used when hl2vr_custom_binds is 1):
+// 0=L-Grip, 1=R-Grip, 2=Btn A, 3=Btn B, 4=Btn X, 5=L-Stick Click, 6=L-Trigger, 7=R-Trigger
+static ConVar hl2vr_custom_binds( "hl2vr_custom_binds", "0", FCVAR_ARCHIVE, "1 = use per-action custom VR button bindings (hl2vr_bind_*), 0 = use preset." );
+static ConVar hl2vr_bind_fire( "hl2vr_bind_fire", "7", FCVAR_ARCHIVE, "VR button ID for Primary Fire (default 7 = Right Trigger)." );
+static ConVar hl2vr_bind_altfire( "hl2vr_bind_altfire", "6", FCVAR_ARCHIVE, "VR button ID for Secondary Fire / Gravity Pull (default 6 = Left Trigger)." );
+static ConVar hl2vr_bind_use( "hl2vr_bind_use", "1", FCVAR_ARCHIVE, "VR button ID for Use / Grab Prop (default 1 = Right Grip)." );
+static ConVar hl2vr_bind_jump( "hl2vr_bind_jump", "2", FCVAR_ARCHIVE, "VR button ID for Jump (default 2 = Button A)." );
+static ConVar hl2vr_bind_reload( "hl2vr_bind_reload", "3", FCVAR_ARCHIVE, "VR button ID for Reload (default 3 = Button B)." );
+static ConVar hl2vr_bind_duck( "hl2vr_bind_duck", "0", FCVAR_ARCHIVE, "VR button ID for Crouch (default 0 = Left Grip)." );
+static ConVar hl2vr_bind_sprint( "hl2vr_bind_sprint", "5", FCVAR_ARCHIVE, "VR button ID for Sprint (default 5 = Left Stick Click)." );
+static ConVar hl2vr_bind_flashlight( "hl2vr_bind_flashlight", "4", FCVAR_ARCHIVE, "VR button ID for Flashlight (default 4 = Button X)." );
 static ConVar hl2vr_move_direction( "hl2vr_move_direction", "0", FCVAR_ARCHIVE, "VR locomotion reference: 0 = HMD look direction, 1 = Left hand direction." );
 static ConVar hl2vr_move_speed( "hl2vr_move_speed", "450.0", FCVAR_ARCHIVE, "Base VR thumbstick forward/side movement scale." );
 static ConVar hl2vr_trigger_threshold( "hl2vr_trigger_threshold", "0.5", FCVAR_ARCHIVE, "Analog trigger activation threshold (0..1)." );
+static ConVar hl2vr_sprint_toggle( "hl2vr_sprint_toggle", "1", FCVAR_ARCHIVE, "1 = Sprint button toggles sprint (auto-stops when movement stick is released), 0 = hold to sprint." );
 static ConVar hl2vr_duck_toggle( "hl2vr_duck_toggle", "1", FCVAR_ARCHIVE, "1 = Duck button toggles crouch, 0 = hold to crouch." );
 static ConVar hl2vr_menu_pointer( "hl2vr_menu_pointer", "1", FCVAR_ARCHIVE, "Enable right VR controller laser pointer for Esc/VGUI menus." );
 
@@ -447,6 +459,7 @@ void CHl2CoopVRInput::Shutdown()
 	m_bAnalogAltFireLatched = false;
 	m_bSnapTurnLatched = false;
 	m_bStickWeaponSwitchLatched = false;
+	m_bSprintToggled = false;
 	m_bDuckToggled = false;
 	m_bPendingWeaponNext = false;
 	m_bPendingWeaponPrev = false;
@@ -555,6 +568,47 @@ void CHl2CoopVRInput::UpdateFingerCurls(
 void CHl2CoopVRInput::ApplyBindingPreset()
 {
 	int preset = hl2vr_binding_preset.GetInt();
+	if ( hl2vr_custom_binds.GetBool() )
+	{
+		// Snapshot physical controller inputs before remapping
+		const bool rawBtns[8] = {
+			m_State.bDuck,       // 0: Left Grip
+			m_State.bUse,        // 1: Right Grip
+			m_State.bJump,       // 2: Button A / Right Stick Click
+			m_State.bReload,     // 3: Button B
+			m_State.bFlashlight, // 4: Button X
+			m_State.bSprint,     // 5: Left Stick Click
+			m_State.bAltFire,    // 6: Left Trigger
+			m_State.bFire        // 7: Right Trigger
+		};
+
+		if ( preset == 3 )
+		{
+			float tmpX = m_State.flMoveX;
+			float tmpY = m_State.flMoveY;
+			m_State.flMoveX = m_State.flTurnX;
+			m_State.flMoveY = m_State.flTurnY;
+			m_State.flTurnX = tmpX;
+			m_State.flTurnY = tmpY;
+		}
+
+		auto readBind = [&]( const ConVar &cv ) -> bool
+		{
+			int idx = clamp( cv.GetInt(), 0, 7 );
+			return rawBtns[idx];
+		};
+
+		m_State.bFire       = readBind( hl2vr_bind_fire );
+		m_State.bAltFire    = readBind( hl2vr_bind_altfire );
+		m_State.bUse        = readBind( hl2vr_bind_use );
+		m_State.bJump       = readBind( hl2vr_bind_jump );
+		m_State.bReload     = readBind( hl2vr_bind_reload );
+		m_State.bDuck       = readBind( hl2vr_bind_duck );
+		m_State.bSprint     = readBind( hl2vr_bind_sprint );
+		m_State.bFlashlight = readBind( hl2vr_bind_flashlight );
+		return;
+	}
+
 	if ( preset == 1 )
 	{
 		bool tmp = m_State.bJump;
@@ -599,6 +653,7 @@ void CHl2CoopVRInput::ComputeEdges( const HL2VRInputState_t &prev )
 	m_State.bJumpJustPressed        = (  m_State.bJump        && !prev.bJump );
 	m_State.bReloadJustPressed      = (  m_State.bReload      && !prev.bReload );
 	m_State.bUseJustPressed         = (  m_State.bUse         && !prev.bUse );
+	m_State.bSprintJustPressed      = (  m_State.bSprint      && !prev.bSprint );
 	m_State.bDuckJustPressed        = (  m_State.bDuck        && !prev.bDuck );
 	m_State.bFlashlightJustPressed  = (  m_State.bFlashlight  && !prev.bFlashlight );
 	m_State.bWeaponNextJustPressed  = (  m_State.bWeaponNext  && !prev.bWeaponNext );
@@ -613,6 +668,8 @@ void CHl2CoopVRInput::ComputeEdges( const HL2VRInputState_t &prev )
 		m_bPendingFlashlight = true;
 	if ( m_State.bMenuJustPressed )
 		m_bPendingMenuToggle = true;
+	if ( m_State.bSprintJustPressed && hl2vr_sprint_toggle.GetBool() )
+		m_bSprintToggled = !m_bSprintToggled;
 	if ( m_State.bDuckJustPressed && hl2vr_duck_toggle.GetBool() )
 		m_bDuckToggled = !m_bDuckToggled;
 }
@@ -652,6 +709,7 @@ void CHl2CoopVRInput::Update( float frametime, const HL2VRHandState_t *pLegacyLe
 
 	if ( !engine || !engine->IsInGame() )
 	{
+		m_bSprintToggled = false;
 		m_bDuckToggled = false;
 	}
 
@@ -799,8 +857,7 @@ void CHl2CoopVRInput::Update( float frametime, const HL2VRHandState_t *pLegacyLe
 			if ( bRIndexTouchAct ) activeMask |= ( 1u << 22 );
 
 			// Optional pose actions
-			static ConVarRef s_eyeHeight( "hl2vr_eye_height_inches" );
-			const float flEyeHeight = s_eyeHeight.IsValid() ? s_eyeHeight.GetFloat() : 64.0f;
+			const float flEyeHeightSub = g_Hl2CoopVR.GetEyeHeightSubtractInches();
 
 			if ( m_hLeftHandPose != k_ulInvalidActionHandle && m_pVRInput->GetPoseActionDataForNextFrame )
 			{
@@ -813,7 +870,7 @@ void CHl2CoopVRInput::Update( float frametime, const HL2VRHandState_t *pLegacyLe
 					&& poseData.bActive && poseData.pose.bPoseIsValid )
 				{
 					m_State.bLeftPoseValid = true;
-					m_State.matLeftPose = OpenVRPose34ToSource( poseData.pose.mDeviceToAbsoluteTracking, flEyeHeight );
+					m_State.matLeftPose = OpenVRPose34ToSource( poseData.pose.mDeviceToAbsoluteTracking, flEyeHeightSub );
 					activeMask |= ( 1u << 15 );
 				}
 			}
@@ -829,7 +886,7 @@ void CHl2CoopVRInput::Update( float frametime, const HL2VRHandState_t *pLegacyLe
 					&& poseData.bActive && poseData.pose.bPoseIsValid )
 				{
 					m_State.bRightPoseValid = true;
-					m_State.matRightPose = OpenVRPose34ToSource( poseData.pose.mDeviceToAbsoluteTracking, flEyeHeight );
+					m_State.matRightPose = OpenVRPose34ToSource( poseData.pose.mDeviceToAbsoluteTracking, flEyeHeightSub );
 					activeMask |= ( 1u << 16 );
 				}
 			}
@@ -1021,92 +1078,170 @@ void CHl2CoopVRInput::ApplyToUserCmd( float frametime, CUserCmd *cmd, bool bGame
 	const float flTurnSpeed = s_turnSpeed.IsValid() ? s_turnSpeed.GetFloat() : 120.0f;
 	const float flMoveScale = clamp( hl2vr_move_speed.GetFloat(), 100.0f, 1000.0f );
 
-	// 1. Locomotion (left thumbstick, radial deadzone, relative to HMD or left hand)
-	float moveX = m_State.flMoveX;
-	float moveY = m_State.flMoveY;
-	float moveMag = sqrtf( moveX * moveX + moveY * moveY );
-	if ( moveMag > dz )
+	C_BasePlayer *player = C_BasePlayer::GetLocalPlayer();
+	if ( player && player->GetVehicle() )
 	{
-		float scaledMag = clamp( ( moveMag - dz ) / ( 1.0f - dz ), 0.0f, 1.0f );
-		float invMag = 1.0f / moveMag;
-		float localFwd = ( moveY * invMag ) * scaledMag * flMoveScale;
-		float localRight = ( moveX * invMag ) * scaledMag * flMoveScale;
-
-		// Determine reference yaw (0 = HMD look direction, 1 = left hand direction)
-		float refYaw = cmd->viewangles.y;
-		const VMatrix &worldFromMidEye = g_ClientVirtualReality.GetWorldFromMidEye();
-		QAngle hmdAngles;
-		MatrixAngles( worldFromMidEye.As3x4(), hmdAngles );
-		refYaw = hmdAngles.y;
-
-		if ( hl2vr_move_direction.GetInt() == 1 )
+		// Steering and throttle stay in seat space even when looking sideways.
+		// The crane reads buttons, while wheeled vehicles also sample analog axes.
+		const float x = m_State.flMoveX, y = m_State.flMoveY;
+		if ( fabsf( x ) > dz )
 		{
-			VMatrix worldFromLeftHand;
-			if ( g_Hl2CoopVR.GetWorldHandTransform( HL2VR_HAND_LEFT, worldFromMidEye, worldFromLeftHand ) )
-			{
-				QAngle leftAngles;
-				MatrixAngles( worldFromLeftHand.As3x4(), leftAngles );
-				refYaw = leftAngles.y;
-			}
+			cmd->sidemove += copysignf( 450.0f * clamp( ( fabsf( x ) - dz ) / ( 1.0f - dz ), 0.0f, 1.0f ), x );
+			cmd->buttons |= x > 0 ? IN_MOVERIGHT : IN_MOVELEFT;
 		}
-
-		// Server evaluates forwardmove/sidemove along the final cmd->viewangles (right-hand aim yaw).
-		// Rotate (localFwd, localRight) from refYaw into aimYaw so pushing forward always walks along refYaw.
-		float aimYaw = cmd->viewangles.y;
-		Vector vHandOrigin;
-		QAngle angHandAngles;
-		if ( g_Hl2CoopVR.GetLastWorldHandAim( vHandOrigin, angHandAngles ) )
+		if ( fabsf( y ) > dz )
 		{
-			aimYaw = angHandAngles.y;
+			cmd->forwardmove += copysignf( 450.0f * clamp( ( fabsf( y ) - dz ) / ( 1.0f - dz ), 0.0f, 1.0f ), y );
+			cmd->buttons |= y > 0 ? IN_FORWARD : IN_BACK;
 		}
-
-		float deltaRad = DEG2RAD( AngleDiff( refYaw, aimYaw ) );
-		float c = cosf( deltaRad );
-		float s = sinf( deltaRad );
-		float outFwd   =  localFwd * c + localRight * s;
-		float outRight = -localFwd * s + localRight * c;
-
-		cmd->forwardmove += outFwd;
-		cmd->sidemove += outRight;
-
-		// CHL2GameMovement::LadderMove reads IN_FORWARD/IN_BACK/IN_MOVELEFT/IN_MOVERIGHT buttons
-		// (not forwardmove/sidemove), so mirror thumbstick intent into directional button flags.
-		if ( localFwd > 10.0f )
-			cmd->buttons |= IN_FORWARD;
-		else if ( localFwd < -10.0f )
-			cmd->buttons |= IN_BACK;
-		if ( localRight > 10.0f )
-			cmd->buttons |= IN_MOVERIGHT;
-		else if ( localRight < -10.0f )
-			cmd->buttons |= IN_MOVELEFT;
-	}
-
-	// 2. Turning (right thumbstick X: 45-deg snap turn default or smooth turn)
-	float turnX = m_State.flTurnX;
-	float turnY = m_State.flTurnY;
-	if ( hl2vr_snap_turn.GetBool() )
-	{
-		if ( m_bSnapTurnLatched )
-		{
-			if ( fabsf( turnX ) < 0.30f )
-			{
-				m_bSnapTurnLatched = false;
-			}
-		}
-		else if ( fabsf( turnX ) > 0.65f && fabsf( turnX ) >= fabsf( turnY ) )
-		{
-			m_bSnapTurnLatched = true;
-			float snapDeg = clamp( hl2vr_snap_turn_angle.GetFloat(), 5.0f, 90.0f );
-			cmd->viewangles.y -= ( turnX > 0.0f ) ? snapDeg : -snapDeg;
-		}
+		m_bPendingWeaponNext = m_bPendingWeaponPrev = false;
+		m_bSnapTurnLatched = fabsf( m_State.flTurnX ) > 0.30f;
+		m_bSprintToggled = false;
+		m_bDuckToggled = false;
 	}
 	else
 	{
-		if ( fabsf( turnX ) > dz && fabsf( turnX ) >= fabsf( turnY ) * 0.5f )
+		// 1. Turning (right thumbstick X: 45-deg snap turn default or smooth turn).
+		// Apply directly to CClientVirtualReality torso yaw so hand aiming never drifts torso.
+		float turnX = m_State.flTurnX;
+		float turnY = m_State.flTurnY;
+		float flTurnDelta = 0.0f;
+		if ( hl2vr_snap_turn.GetBool() )
 		{
-			float sign = ( turnX >= 0.0f ) ? 1.0f : -1.0f;
-			float scaledTurn = clamp( ( fabsf( turnX ) - dz ) / ( 1.0f - dz ), 0.0f, 1.0f );
-			cmd->viewangles.y -= sign * scaledTurn * flTurnSpeed * frametime;
+			if ( m_bSnapTurnLatched )
+			{
+				if ( fabsf( turnX ) < 0.30f )
+				{
+					m_bSnapTurnLatched = false;
+				}
+			}
+			else if ( fabsf( turnX ) > 0.65f && fabsf( turnX ) >= fabsf( turnY ) )
+			{
+				m_bSnapTurnLatched = true;
+				float snapDeg = clamp( hl2vr_snap_turn_angle.GetFloat(), 5.0f, 90.0f );
+				flTurnDelta = ( turnX > 0.0f ) ? -snapDeg : snapDeg;
+			}
+		}
+		else
+		{
+			if ( fabsf( turnX ) > dz && fabsf( turnX ) >= fabsf( turnY ) * 0.5f )
+			{
+				float sign = ( turnX >= 0.0f ) ? 1.0f : -1.0f;
+				float scaledTurn = clamp( ( fabsf( turnX ) - dz ) / ( 1.0f - dz ), 0.0f, 1.0f );
+				flTurnDelta = -sign * scaledTurn * flTurnSpeed * frametime;
+			}
+		}
+		if ( fabsf( flTurnDelta ) > 1e-4f )
+		{
+			g_ClientVirtualReality.AddTorsoYaw( flTurnDelta );
+		}
+
+		// 2. Locomotion (left thumbstick with radial deadzone, or keyboard WASD fallback).
+		// Rotate once cleanly from refYaw (HMD or left hand) into the final cmd->viewangles yaw
+		// (right-hand aim yaw) so walking forward/back/left/right never double-rotates or slides.
+		float moveX = m_State.flMoveX;
+		float moveY = m_State.flMoveY;
+		float moveMag = sqrtf( moveX * moveX + moveY * moveY );
+
+		float localFwd = 0.0f;
+		float localRight = 0.0f;
+		bool bStickMoving = ( moveMag > dz );
+		if ( bStickMoving )
+		{
+			float scaledMag = clamp( ( moveMag - dz ) / ( 1.0f - dz ), 0.0f, 1.0f );
+			float invMag = 1.0f / moveMag;
+			localFwd   = ( moveY * invMag ) * scaledMag * flMoveScale;
+			localRight = ( moveX * invMag ) * scaledMag * flMoveScale;
+		}
+		else
+		{
+			// Auto-cancel toggled sprint when player stops moving the stick (unless pressing WASD)
+			if ( fabsf( cmd->forwardmove ) < 1.0f && fabsf( cmd->sidemove ) < 1.0f )
+			{
+				m_bSprintToggled = false;
+			}
+			localFwd = cmd->forwardmove;
+			localRight = cmd->sidemove;
+		}
+
+		if ( fabsf( localFwd ) > 1.0f || fabsf( localRight ) > 1.0f )
+		{
+			auto extractFlatYaw = []( const VMatrix &mat ) -> float
+			{
+				Vector vFwd = mat.GetForward();
+				vFwd.z = 0.0f;
+				if ( vFwd.LengthSqr() > 0.01f )
+				{
+					return RAD2DEG( atan2f( vFwd.y, vFwd.x ) );
+				}
+				Vector vUp = mat.GetUp();
+				vUp.z = 0.0f;
+				if ( vUp.LengthSqr() > 0.01f )
+				{
+					// Looking straight down: +up points forward; straight up: -up points forward
+					if ( mat.GetForward().z > 0.0f )
+						vUp = -vUp;
+					return RAD2DEG( atan2f( vUp.y, vUp.x ) );
+				}
+				QAngle ang;
+				MatrixAngles( mat.As3x4(), ang );
+				return ang.y;
+			};
+
+			const VMatrix &worldFromMidEye = g_ClientVirtualReality.GetWorldFromMidEye();
+			float refYaw = extractFlatYaw( worldFromMidEye );
+
+			if ( bStickMoving && hl2vr_move_direction.GetInt() == 1 )
+			{
+				VMatrix worldFromLeftHand;
+				if ( g_Hl2CoopVR.GetWorldHandTransform( HL2VR_HAND_LEFT, worldFromMidEye, worldFromLeftHand, false ) )
+				{
+					refYaw = extractFlatYaw( worldFromLeftHand );
+				}
+			}
+
+			// Must match the exact yaw that in_main.cpp writes into cmd->viewangles (with roll=0)!
+			float aimYaw = refYaw;
+			Vector vHandOrigin;
+			QAngle angHandAngles;
+			if ( g_Hl2CoopVR.GetLastWorldHandAim( vHandOrigin, angHandAngles ) )
+			{
+				aimYaw = AngleNormalize( angHandAngles.y );
+			}
+			else
+			{
+				QAngle hmdAngles;
+				MatrixAngles( worldFromMidEye.As3x4(), hmdAngles );
+				aimYaw = AngleNormalize( hmdAngles.y );
+			}
+
+			float deltaRad = DEG2RAD( AngleDiff( refYaw, aimYaw ) );
+			float c = cosf( deltaRad );
+			float s = sinf( deltaRad );
+			float outFwd   =  localFwd * c + localRight * s;
+			float outRight = -localFwd * s + localRight * c;
+
+			cmd->forwardmove = outFwd;
+			cmd->sidemove    = outRight;
+
+			// Mirror stick intent into directional buttons only for ladder movement
+			if ( bStickMoving )
+			{
+				cmd->buttons &= ~( IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT );
+				if ( localFwd > 10.0f )
+					cmd->buttons |= IN_FORWARD;
+				else if ( localFwd < -10.0f )
+					cmd->buttons |= IN_BACK;
+				if ( localRight > 10.0f )
+					cmd->buttons |= IN_MOVERIGHT;
+				else if ( localRight < -10.0f )
+					cmd->buttons |= IN_MOVELEFT;
+			}
+		}
+		else if ( m_State.bUsingIVRInput )
+		{
+			cmd->forwardmove = 0.0f;
+			cmd->sidemove = 0.0f;
 		}
 	}
 
@@ -1121,8 +1256,16 @@ void CHl2CoopVRInput::ApplyToUserCmd( float frametime, CUserCmd *cmd, bool bGame
 		cmd->buttons |= IN_RELOAD;
 	if ( m_State.bUse )
 		cmd->buttons |= IN_USE;
-	if ( m_State.bSprint )
+
+	if ( hl2vr_sprint_toggle.GetBool() )
+	{
+		if ( m_bSprintToggled )
+			cmd->buttons |= IN_SPEED;
+	}
+	else if ( m_State.bSprint )
+	{
 		cmd->buttons |= IN_SPEED;
+	}
 
 	if ( hl2vr_duck_toggle.GetBool() )
 	{

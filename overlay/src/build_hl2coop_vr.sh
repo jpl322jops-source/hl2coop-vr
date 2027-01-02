@@ -70,7 +70,7 @@ fi
 solution_out="_vpc_/sdk_hl2coop_vr"
 build_dir="${solution_out}_$BUILD_MODE"
 
-if [[ ! -e "$build_dir/build.ninja" ]]; then
+if [[ ! -e "$build_dir/build.ninja" || game/server/server_hl2mp.vpc -nt "$build_dir/build.ninja" || game/client/client_hl2mp.vpc -nt "$build_dir/build.ninja" ]]; then
     devtools/bin/vpc /hl2mp /linux64 /ninja /define:SOURCESDK +everything /nosrcctl /mksln "$solution_out"
 fi
 

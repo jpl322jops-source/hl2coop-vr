@@ -20,6 +20,7 @@
 
 struct VR_IVRSystem_FnTable;
 struct VR_IVRCompositor_FnTable;
+struct VR_IVROverlay_FnTable;
 class CUserCmd;
 
 enum HL2VRHand_t
@@ -82,11 +83,16 @@ public:
 
 	// HL2 Co-op VR extensions (6DoF hands & controller input)
 	const HL2VRHandState_t &GetHandState( HL2VRHand_t hand ) const { return m_Hands[hand]; }
-	bool GetWorldHandTransform( HL2VRHand_t hand, const VMatrix &worldFromMidEye, VMatrix &outWorldFromHand ) const;
+	bool IsSteamVRDrawingControllers() const;
+	bool GetGripTransform( HL2VRHand_t hand, VMatrix &rawFromGrip ) const;
+	bool GetWorldHandTransform( HL2VRHand_t hand, const VMatrix &worldFromMidEye, VMatrix &outWorldFromHand, bool alignPalm = true ) const;
 	void SetLastWorldHandAim( const Vector &origin, const QAngle &angles, bool bValid );
 	bool GetLastWorldHandAim( Vector &outOrigin, QAngle &outAngles ) const;
 	void ApplyControllerInput( float frametime, CUserCmd *cmd );
 	void CalibrateHeight();
+	float GetEyeHeightSubtractInches() const;
+	bool HasRawHmdHeight() const { return m_bHasRawHmdHeight; }
+	float GetRawHmdHeightInches() const { return m_flRawHmdHeightInches; }
 	void PrintStatus() const;
 
 	// Render-stage pixel probe (hl2vr_debug 1): logs eye RT samples + view state every ~120 frames.
@@ -96,19 +102,35 @@ public:
 	// pairing (must be called on level transitions and RT/device resets).
 	void InvalidateGLCache();
 	void OnLevelTransition();
+	void BeginLevelTransition();
+	void NotifyLevelLoaded();
+	void FinishLevelTransition();
 
 private:
 	bool LoadOpenVRRuntime();
 	void UnloadOpenVRRuntime();
 	bool InitOpenVRSession();
 	void ShutdownOpenVRSession();
+	void InitLoadingOverlay();
+	void ShutdownLoadingOverlay();
+	void ShowLoadingOverlay();
+	void HideLoadingOverlay();
 	void UpdateControllerHand( HL2VRHand_t hand, uint32 deviceIndex, const void *pTrackedPoses );
 
 	void *m_pOpenVRLib;
 	VR_IVRSystem_FnTable *m_pVRSystem;
 	VR_IVRCompositor_FnTable *m_pVRCompositor;
+	VR_IVROverlay_FnTable *m_pVROverlay;
+	uint64 m_ulLoadingOverlay;
+	bool m_bLoadingOverlayVisible;
+	bool m_bInLevelTransition;
+	bool m_bLevelReadyForFadeIn;
+	int m_nPostLoadStableFrames;
+	float m_aLastRawHmdMat[3][4];
+	bool m_bHasLastRawHmdMat;
 
 	bool m_bInitialized;
+	bool m_bSessionOpen;
 	bool m_bActive;
 	bool m_bForceVR;
 
@@ -119,6 +141,11 @@ private:
 	float m_flRawHmdHeightInches;
 	bool m_bHasRawHmdHeight;
 	HL2VRHandState_t m_Hands[HL2VR_HAND_COUNT];
+	uint32 m_gripDevice[HL2VR_HAND_COUNT];
+	bool m_hasGrip[HL2VR_HAND_COUNT];
+	bool m_questPad[HL2VR_HAND_COUNT];
+	VMatrix m_rawFromGrip[HL2VR_HAND_COUNT];
+	void ResolveGrip( HL2VRHand_t hand, uint32 deviceIndex );
 
 	bool m_bLastWorldHandAimValid;
 	Vector m_vecLastWorldHandOrigin;
@@ -134,9 +161,11 @@ private:
 	// Cached GL handles (invalidated on RT recreate/shutdown/activate/deactivate/level change)
 	int m_nCachedGLFbo[2];
 	int m_nCachedGLTex[2];
+	int m_nCachedGLTexFmt[2];
 	ITexture *m_pCachedEyeRT[2];
 
 	// Strict WaitGetPoses <-> Submit(L/R) pairing per frame
+	bool m_bNativeSystemTable;
 	bool m_bPosesValidForFrame;
 	bool m_bEyeSubmitted[2];
 	int m_nConsecutiveInvalidTex[2];

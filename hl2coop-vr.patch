@@ -232,17 +232,18 @@ index 8a48ca6..339579c 100644
 +// Jeep
 +sk_max_gauss_round		"30"
 diff --git a/game/mod_hl2mp/gameinfo.txt b/game/mod_hl2mp/gameinfo.txt
-index 2246f25..abdd517 100644
+index 2246f25..8485784 100644
 --- a/game/mod_hl2mp/gameinfo.txt
 +++ b/game/mod_hl2mp/gameinfo.txt
 @@ -1,12 +1,12 @@
  "GameInfo"
  {
 -	game	"My First HL2MP Mod"
-+	game	"Half-Life 2 Co-op VR"
- 	title	"HALF+LIFE'"
+-	title	"HALF+LIFE'"
 -	title2	"deathmatch"
-+	title2	"co-op vr"
++	game	"Half-Life 2 Co-op VR"
++	title	""
++	title2	""
  	type multiplayer_only
  	nomodels 0
  	nohimodel 1
@@ -251,20 +252,27 @@ index 2246f25..abdd517 100644
  	supportsvr	1
  	hidden_maps
  	{
-@@ -56,9 +56,9 @@
+@@ -56,9 +56,17 @@
  			// VPK and we can avoid making thousands of file system calls to attempt to open files
  			// in folders where they don't exist.  (Searching a VPK is much faster than making an operating
  			// system call.)
 -			game+mod			|appid_243750|hl2mp/hl2mp_english.vpk
 -			game+mod			|appid_243750|hl2mp/hl2mp_pak.vpk
--
++			// Campaign scene cache (scenes/scenes.image) and dialogue scripts.
++			game+mod			|appid_220|hl2/hl2_pak.vpk
+ 
++			// Mount Russian HL2 voice-over when installed via HL2 (AppID 220) or HL2:VR (AppID 658920).
++			// Missing VPKs are skipped cleanly by Source, so English VO stays the automatic fallback.
++			game				|appid_220|hl2/hl2_sound_vo_russian.vpk
++			game				|appid_658920|hl2/hl2_sound_vo_russian.vpk
++
 +			// Mount full HL2 / HL2 Complete VPKs ABOVE hl2mp_pak.vpk so real NPC animations
 +			// (police_animations.mdl, combine_soldier_anims.mdl, citizen/rebel anims) are not
 +			// shadowed by HL2MP's 484-byte dummy animation stubs (fixes T-posing Metrocops/NPCs).
  			game				|appid_243750|hl2_complete/hl2_complete_textures.vpk
  			game				|appid_243750|hl2_complete/hl2_complete_sound_vo_english.vpk
  			game				|appid_243750|hl2_complete/hl2_complete_sound_misc.vpk
-@@ -69,6 +69,18 @@
+@@ -69,6 +77,18 @@
  			game				|appid_243750|hl2/hl2_sound_misc.vpk
  			game				|appid_243750|hl2/hl2_misc.vpk
  
@@ -283,7 +291,7 @@ index 2246f25..abdd517 100644
  			platform			|appid_243750|platform/platform_misc.vpk
  
  			game				|appid_243750|hl2mp
-@@ -78,6 +90,12 @@
+@@ -78,6 +98,12 @@
  			game				|appid_243750|hl2
  			platform			|appid_243750|platform
  
@@ -296,6 +304,271 @@ index 2246f25..abdd517 100644
  			// Random files downloaded from gameservers go into a seperate directory, so
  			// that it's easy to keep those files segregated from the official game files
  			// or customizations intentially installed by the user.
+diff --git a/src/game/client/c_baseflex.cpp b/src/game/client/c_baseflex.cpp
+index 1cc6317..f89478d 100644
+--- a/src/game/client/c_baseflex.cpp
++++ b/src/game/client/c_baseflex.cpp
+@@ -20,6 +20,11 @@
+ #include "choreoscene.h"
+ #include "choreoactor.h"
+ #include "toolframework_client.h"
++#if defined( HL2MP ) && defined( LINUX )
++#include "igamesystem.h"
++#include "materialsystem/imesh.h"
++#include "istudiorender.h"
++#endif
+ 
+ // memdbgon must be the last include file in a .cpp file!!!
+ #include "tier0/memdbgon.h"
+@@ -1288,6 +1293,237 @@ void C_BaseFlex::RunFlexDelay( int nFlexWeightCount, float *pFlexWeights, float
+ }
+ 
+ 
++#if defined( HL2MP ) && defined( LINUX )
++// On Linux OpenGL (libtogl GL_ARB_buffer_storage), dynamic vertex buffers share a
++// persistent-mapped ring buffer whose cursor advances by UnlockActualSize bytes
++// without rounding up to 16 bytes. Non-16B-aligned dynamic locks (such as eyeball
++// meshes with odd vertex counts) leave the cursor at 8 mod 16, causing SIGSEGV (#GP)
++// in studiorender's SSE software mesh path (movntps requires 16-byte alignment) on
++// HL2 ver=44 NPCs with non-HWSKINNED flexed strip groups (Kleiner, Eli, Breen,
++// Barney, Mossman, citizens, etc.). Pad the shared dynamic VB cursor to 16 bytes
++// whenever a studio dynamic mesh lock returns a misaligned vertex buffer address.
++namespace
++{
++	typedef void ( *LockMeshFn_t )( IMesh *, int, int, MeshDesc_t & );
++
++	static const int kLockMeshVtableSlot = 19; // IMesh::LockMesh (0x98 / 8 on x86-64 Itanium ABI)
++	static const int kVtableCopySlots = 64;
++	static const int kMaxPatchedMeshes = 4;
++
++	struct PatchedMeshEntry_t
++	{
++		IMesh *pMesh;
++		void **pOrigVtable;
++		void *aPatchedVtable[kVtableCopySlots + 2]; // [-2]=offset_to_top, [-1]=typeinfo, [0..63]=slots
++		LockMeshFn_t pOrigLockMesh;
++	};
++
++	static PatchedMeshEntry_t s_PatchedMeshes[kMaxPatchedMeshes];
++	static int s_nPatchedMeshes = 0;
++	static IVertexBuffer *s_pPadVB = NULL;
++	static VertexFormat_t s_PadFormat = 0;
++	static int s_nPadStride = 0;
++	static bool s_bInPad = false;
++
++	static void PadDynamicVBOnce()
++	{
++		if ( !s_pPadVB || s_nPadStride <= 0 )
++			return;
++
++		VertexDesc_t padDesc;
++		memset( &padDesc, 0, sizeof( padDesc ) );
++		s_pPadVB->BeginCastBuffer( s_PadFormat );
++		if ( s_pPadVB->Lock( 1, false, padDesc ) )
++		{
++			uintptr_t curRem = reinterpret_cast<uintptr_t>( padDesc.m_pPosition ) & 15u;
++			if ( padDesc.m_pPosition )
++				memset( padDesc.m_pPosition, 0, s_nPadStride );
++			s_pPadVB->Unlock( 1, padDesc );
++
++			uintptr_t nextRem = ( curRem + (uintptr_t)s_nPadStride ) & 15u;
++			if ( nextRem != 0 )
++			{
++				int padVerts = 0;
++				for ( int k = 1; k <= 4; ++k )
++				{
++					if ( ( ( nextRem + (uintptr_t)( k * s_nPadStride ) ) & 15u ) == 0 )
++					{
++						padVerts = k;
++						break;
++					}
++				}
++				if ( padVerts > 0 )
++				{
++					memset( &padDesc, 0, sizeof( padDesc ) );
++					if ( s_pPadVB->Lock( padVerts, false, padDesc ) )
++					{
++						if ( padDesc.m_pPosition )
++							memset( padDesc.m_pPosition, 0, padVerts * s_nPadStride );
++						s_pPadVB->Unlock( padVerts, padDesc );
++					}
++				}
++			}
++		}
++		s_pPadVB->EndCastBuffer();
++	}
++
++	static void AlignedLockMesh( IMesh *pMesh, int nVertexCount, int nIndexCount, MeshDesc_t &desc )
++	{
++		LockMeshFn_t pOrig = NULL;
++		for ( int i = 0; i < s_nPatchedMeshes; ++i )
++		{
++			if ( s_PatchedMeshes[i].pMesh == pMesh )
++			{
++				pOrig = s_PatchedMeshes[i].pOrigLockMesh;
++				break;
++			}
++		}
++		if ( !pOrig )
++			return;
++
++		pOrig( pMesh, nVertexCount, nIndexCount, desc );
++
++		if ( !s_bInPad && s_pPadVB && nVertexCount > 0 && nIndexCount == 0 &&
++			 desc.m_pPosition && ( reinterpret_cast<uintptr_t>( desc.m_pPosition ) & 15u ) != 0 )
++		{
++			s_bInPad = true;
++			for ( int attempt = 0; attempt < 3; ++attempt )
++			{
++				if ( ( reinterpret_cast<uintptr_t>( desc.m_pPosition ) & 15u ) == 0 )
++					break;
++				pMesh->UnlockMesh( 0, 0, desc );
++				PadDynamicVBOnce();
++				pOrig( pMesh, nVertexCount, nIndexCount, desc );
++			}
++			s_bInPad = false;
++		}
++	}
++
++	class CLinuxStudioDynamicMeshAligner : public CAutoGameSystem
++	{
++	public:
++		CLinuxStudioDynamicMeshAligner() : CAutoGameSystem( "LinuxStudioDynamicMeshAligner" ), m_bInstalled( false ) {}
++
++		void EnsureInstalled()
++		{
++			if ( m_bInstalled || !materials )
++				return;
++
++			CMatRenderContextPtr pRenderContext( materials );
++			if ( !pRenderContext )
++				return;
++
++			const VertexFormat_t kCandidateFormats[] = {
++				VERTEX_POSITION | VERTEX_FORMAT_USE_EXACT_FORMAT,
++				VERTEX_POSITION | VERTEX_TEXCOORD_SIZE( 0, 2 ) | VERTEX_FORMAT_USE_EXACT_FORMAT,
++				VERTEX_POSITION | VERTEX_NORMAL | VERTEX_FORMAT_USE_EXACT_FORMAT,
++				VERTEX_POSITION,
++			};
++
++			for ( int pass = 0; pass < 2 && !s_pPadVB; ++pass )
++			{
++				for ( int i = 0; i < ARRAYSIZE( kCandidateFormats ); ++i )
++				{
++					IVertexBuffer *pVB = pRenderContext->GetDynamicVertexBuffer( 1, kCandidateFormats[i], false );
++					if ( !pVB )
++						continue;
++
++					VertexDesc_t probe;
++					memset( &probe, 0, sizeof( probe ) );
++					pVB->BeginCastBuffer( kCandidateFormats[i] );
++					if ( pVB->Lock( 1, false, probe ) )
++					{
++						int stride = probe.m_VertexSize_Position;
++						if ( probe.m_pPosition && stride > 0 )
++							memset( probe.m_pPosition, 0, stride );
++						pVB->Unlock( 1, probe );
++
++						bool ok = ( pass == 0 ) ? ( stride > 0 && ( stride & 7 ) != 0 ) : ( stride > 0 && ( stride & 15 ) != 0 );
++						if ( ok )
++						{
++							s_pPadVB = pVB;
++							s_PadFormat = kCandidateFormats[i];
++							s_nPadStride = stride;
++							pVB->EndCastBuffer();
++							break;
++						}
++					}
++					pVB->EndCastBuffer();
++				}
++			}
++
++			if ( !s_pPadVB )
++				return;
++
++			IMesh *apMeshes[2] = {
++				pRenderContext->GetDynamicMeshEx( MATERIAL_VERTEX_FORMAT_MODEL_SKINNED, false ),
++				pRenderContext->GetDynamicMeshEx( MATERIAL_VERTEX_FORMAT_MODEL_SKINNED_DX7, false ),
++			};
++
++			for ( int i = 0; i < 2; ++i )
++			{
++				IMesh *pMesh = apMeshes[i];
++				if ( !pMesh )
++					continue;
++
++				bool bAlready = false;
++				for ( int j = 0; j < s_nPatchedMeshes; ++j )
++				{
++					if ( s_PatchedMeshes[j].pMesh == pMesh )
++					{
++						bAlready = true;
++						break;
++					}
++				}
++				if ( bAlready || s_nPatchedMeshes >= kMaxPatchedMeshes )
++					continue;
++
++				void **pOrigVtable = *reinterpret_cast<void ***>( pMesh );
++				if ( !pOrigVtable )
++					continue;
++
++				PatchedMeshEntry_t &entry = s_PatchedMeshes[s_nPatchedMeshes++];
++				entry.pMesh = pMesh;
++				entry.pOrigVtable = pOrigVtable;
++				memcpy( entry.aPatchedVtable, pOrigVtable - 2, ( kVtableCopySlots + 2 ) * sizeof( void * ) );
++				entry.pOrigLockMesh = reinterpret_cast<LockMeshFn_t>( pOrigVtable[kLockMeshVtableSlot] );
++				entry.aPatchedVtable[2 + kLockMeshVtableSlot] = reinterpret_cast<void *>( &AlignedLockMesh );
++				*reinterpret_cast<void ***>( pMesh ) = &entry.aPatchedVtable[2];
++			}
++
++			m_bInstalled = ( s_nPatchedMeshes > 0 );
++		}
++
++		virtual void LevelInitPreEntity()
++		{
++			// Re-verify dynamic VB & skinned IMesh pointers across level transitions
++			m_bInstalled = false;
++			EnsureInstalled();
++		}
++
++		virtual void Shutdown()
++		{
++			for ( int i = 0; i < s_nPatchedMeshes; ++i )
++			{
++				if ( s_PatchedMeshes[i].pMesh && s_PatchedMeshes[i].pOrigVtable )
++				{
++					*reinterpret_cast<void ***>( s_PatchedMeshes[i].pMesh ) = s_PatchedMeshes[i].pOrigVtable;
++				}
++			}
++			s_nPatchedMeshes = 0;
++			s_pPadVB = NULL;
++			s_nPadStride = 0;
++			m_bInstalled = false;
++		}
++
++	private:
++		bool m_bInstalled;
++	};
++
++	static CLinuxStudioDynamicMeshAligner s_LinuxStudioDynamicMeshAligner;
++}
++#endif
++
+ //-----------------------------------------------------------------------------
+ // Purpose: convert the global flex controllers into model specific flex weights
+ //-----------------------------------------------------------------------------
+@@ -1297,6 +1533,10 @@ void C_BaseFlex::SetupLocalWeights( const matrix3x4_t *pBoneToWorld, int nFlexWe
+ 	if ( !hdr )
+ 		return;
+ 
++#if defined( HL2MP ) && defined( LINUX )
++	s_LinuxStudioDynamicMeshAligner.EnsureInstalled();
++#endif
++
+ 	// BUGBUG: We have a bug with SetCustomModel that causes a disagreement between the studio header here and the one used in l_studio.cpp CModelRender::DrawModelExecute
+ 	// So when we hit that case, let's not do any work because otherwise we'd crash since the array sizes (m_flFlexDelayedWeight vs pFlexWeights) don't match.
+ 	// Note that this check is duplicated in CEconEntity::SetupWeights.
 diff --git a/src/game/client/c_baseviewmodel.cpp b/src/game/client/c_baseviewmodel.cpp
 index a3431e7..beaa0da 100644
 --- a/src/game/client/c_baseviewmodel.cpp
@@ -339,6 +612,73 @@ index a3431e7..beaa0da 100644
  	// Unformat the attachment.
  	::FormatViewModelAttachment( vOrigin, true );
  }
+diff --git a/src/game/client/c_vehicle_jeep.cpp b/src/game/client/c_vehicle_jeep.cpp
+index a59e291..550b411 100644
+--- a/src/game/client/c_vehicle_jeep.cpp
++++ b/src/game/client/c_vehicle_jeep.cpp
+@@ -12,6 +12,7 @@
+ #include "c_baseplayer.h"
+ #include "c_te_effect_dispatch.h"
+ #include "fx.h"
++#include "sourcevr/isourcevirtualreality.h"
+ 
+ // memdbgon must be the last include file in a .cpp file!!!
+ #include "tier0/memdbgon.h"
+@@ -76,9 +77,8 @@ void C_PropJeep::Simulate( void )
+ 
+ 		int iAttachment = LookupAttachment( "headlight" );
+ 
+-		if ( iAttachment != INVALID_PARTICLE_ATTACHMENT )
++		if ( iAttachment > 0 && GetAttachment( iAttachment, vVector, vAngle ) )
+ 		{
+-			GetAttachment( iAttachment, vVector, vAngle );
+ 			AngleVectors( vAngle, &vecForward, &vecRight, &vecUp );
+ 		
+ 			m_pHeadlight->UpdateLight( vVector, vecForward, vecRight, vecUp, JEEP_HEADLIGHT_DISTANCE );
+@@ -133,6 +133,9 @@ void C_PropJeep::UpdateViewAngles( C_BasePlayer *pLocalPlayer, CUserCmd *pCmd )
+ //-----------------------------------------------------------------------------
+ void C_PropJeep::DampenEyePosition( Vector &vecVehicleEyePos, QAngle &vecVehicleEyeAngles )
+ {
++	if ( UseVR() )
++		return;
++
+ #ifdef HL2_CLIENT_DLL
+ 	// Get the frametime. (Check to see if enough time has passed to warrent dampening).
+ 	float flFrameTime = gpGlobals->frametime;
+@@ -260,12 +263,18 @@ void C_PropJeep::DampenUpMotion( Vector &vecVehicleEyePos, QAngle &vecVehicleEye
+ //-----------------------------------------------------------------------------
+ // Purpose: 
+ //-----------------------------------------------------------------------------
+-void C_PropJeep::OnEnteredVehicle( C_BasePlayer *pPlayer )
++void C_PropJeep::OnEnteredVehicle( C_BaseCombatCharacter *pPassenger )
+ {
++	if ( pPassenger != C_BasePlayer::GetLocalPlayer() )
++		return;
++
++	BaseClass::OnEnteredVehicle( pPassenger );
++	m_flViewAngleDeltaTime = 0.0f;
+ 	int eyeAttachmentIndex = LookupAttachment( "vehicle_driver_eyes" );
+ 	Vector vehicleEyeOrigin;
+ 	QAngle vehicleEyeAngles;
+-	GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles );
++	if ( eyeAttachmentIndex <= 0 || !GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles ) )
++		vehicleEyeOrigin = GetAbsOrigin();
+ 
+ 	m_vecLastEyeTarget = vehicleEyeOrigin;
+ 	m_vecLastEyePos = vehicleEyeOrigin;
+diff --git a/src/game/client/c_vehicle_jeep.h b/src/game/client/c_vehicle_jeep.h
+index d7e53c1..bd2ae76 100644
+--- a/src/game/client/c_vehicle_jeep.h
++++ b/src/game/client/c_vehicle_jeep.h
+@@ -40,7 +40,7 @@ public:
+ 	void UpdateViewAngles( C_BasePlayer *pLocalPlayer, CUserCmd *pCmd );
+ 	void DampenEyePosition( Vector &vecVehicleEyePos, QAngle &vecVehicleEyeAngles );
+ 
+-	void OnEnteredVehicle( C_BasePlayer *pPlayer );
++	void OnEnteredVehicle( C_BaseCombatCharacter *pPassenger ) override;
+ 	void Simulate( void );
+ 
+ private:
 diff --git a/src/game/client/cdll_client_int.cpp b/src/game/client/cdll_client_int.cpp
 index b9d517f..aefdab5 100644
 --- a/src/game/client/cdll_client_int.cpp
@@ -431,10 +771,10 @@ index 7fcf892..4d8e47d 100644
  	}
  }
 diff --git a/src/game/client/client_virtualreality.cpp b/src/game/client/client_virtualreality.cpp
-index a8da76b..5bfb930 100644
+index a8da76b..06c1ec2 100644
 --- a/src/game/client/client_virtualreality.cpp
 +++ b/src/game/client/client_virtualreality.cpp
-@@ -7,6 +7,14 @@
+@@ -7,6 +7,15 @@
  #include "cbase.h"
  
  #include "client_virtualreality.h"
@@ -442,6 +782,7 @@ index a8da76b..5bfb930 100644
 +#include "hl2coop_vr/hl2coop_vr.h"
 +#include "hl2coop_vr/hl2coop_vr_hands.h"
 +#include "hl2coop_vr/hl2coop_vr_input.h"
++#include "hl2coop_vr/hl2coop_vr_menu.h"
 +#include "hl2coop_vr_net.h"
 +#include "c_baseplayer.h"
 +#include "c_basecombatweapon.h"
@@ -449,7 +790,7 @@ index a8da76b..5bfb930 100644
  
  #include "materialsystem/itexture.h"
  #include "materialsystem/materialsystem_config.h"
-@@ -66,8 +74,8 @@ ConVar vr_translation_limit( "vr_translation_limit", "10.0", 0, "How far the in-
+@@ -66,8 +75,8 @@ ConVar vr_translation_limit( "vr_translation_limit", "10.0", 0, "How far the in-
  
  // HUD config values
  ConVar vr_render_hud_in_world( "vr_render_hud_in_world", "1" );
@@ -460,7 +801,38 @@ index a8da76b..5bfb930 100644
  ConVar vr_hud_display_ratio( "vr_hud_display_ratio", "0.95", FCVAR_ARCHIVE );
  ConVar vr_hud_never_overlay( "vr_hud_never_overlay", "0" );
  
-@@ -421,6 +429,13 @@ void CClientVirtualReality::DrawMainMenu()
+@@ -125,6 +134,15 @@ static ConCommand vr_cycle_aim_move_mode("vr_cycle_aim_move_mode", CC_VR_Cycle_A
+ // --------------------------------------------------------------------
+ // Purpose:  Switch to/from VR mode.
+ // --------------------------------------------------------------------
++// Capture one pose per open menu, shared by both eyes and pointer hit tests.
++static bool s_bMenuAnchored = false;
++static bool s_bMenuInGame = false;
++static VMatrix s_menuPose;
++CON_COMMAND( hl2vr_recenter_menu, "Place the open VR menu in front of the headset again" )
++{
++	s_bMenuAnchored = false;
++}
++
+ CON_COMMAND( vr_activate, "Switch to VR mode" )
+ {
+ 	g_ClientVirtualReality.Activate();
+@@ -375,7 +393,13 @@ void CClientVirtualReality::DrawMainMenu()
+ 		vgui::ipanel()->SetSize( root, viewWidth, viewHeight );
+ 	}
+ 
+-	// paint the main menu and cursor
++	// paint the styled glass backdrop and main menu + cursor
++#ifdef HL2MP
++	if ( g_pSourceVR == &g_Hl2CoopVR )
++	{
++		HL2VRMenu_PaintStyledEscBackdrop( viewWidth, viewHeight, false );
++	}
++#endif
+ 	render->VGui_Paint( (PaintMode_t) ( PAINT_UIPANELS | PAINT_CURSOR ) );
+ 
+ 	pRenderContext->OverrideAlphaWriteEnable( false, true );
+@@ -421,6 +445,13 @@ void CClientVirtualReality::DrawMainMenu()
  		ITexture *pDepth = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(nView-1), ISourceVirtualReality::RT_Depth );
  		render->Push3DView( viewEye[nView], VIEW_CLEAR_DEPTH|VIEW_CLEAR_COLOR, pColor, NULL, pDepth );
  		RenderHUDQuad( false,  false );
@@ -474,7 +846,90 @@ index a8da76b..5bfb930 100644
  		render->PopView( NULL );
  
  		PostProcessFrame( (StereoEye_t)nView );
-@@ -548,6 +563,30 @@ bool CClientVirtualReality::OverrideView ( CViewSetup *pViewMiddle, Vector *pVie
+@@ -470,23 +501,76 @@ bool CClientVirtualReality::OverrideView ( CViewSetup *pViewMiddle, Vector *pVie
+ 	m_PlayerTorsoOrigin = pViewMiddle->origin;
+ 
+ 	// Ignore what was passed in - it's just the direction the weapon is pointing, which was determined by last frame's HMD orientation!
+-	// Instead use our cached value.
++	// Instead use our cached value — EXCEPT when looking through an external cutscene camera (point_viewcontrol),
++	// where we want true 3D stereo + HMD head-tracking anchored to the camera's live position & orientation!
++	C_BasePlayer *pLocalPlayer = C_BasePlayer::GetLocalPlayer();
++	int nViewEntity = render ? render->GetViewEntity() : 0;
++	const bool bExternalViewEntity = ( pLocalPlayer != NULL && nViewEntity > 0 && pLocalPlayer->entindex() != nViewEntity );
++
++	static bool s_bWasExternalViewEntity = false;
++	static bool s_bWasInVehicle = false;
++	static Vector s_vecVehicleHmdAnchor( 0.0f, 0.0f, 0.0f );
++	const bool bInVehicle = ( pLocalPlayer != NULL && pLocalPlayer->GetVehicle() != NULL );
++
+ 	QAngle torsoAngles = m_PlayerTorsoAngle;
++	if ( bExternalViewEntity )
++	{
++		torsoAngles = QAngle( clamp( AngleNormalize( originalMiddleAngles.x ), -85.0f, 85.0f ), AngleNormalize( originalMiddleAngles.y ), 0.0f );
++	}
++	else if ( bInVehicle )
++	{
++		// Keep torso aligned with the vehicle seat heading so the player turns naturally with the jeep/airboat
++		torsoAngles = QAngle( 0.0f, AngleNormalize( originalMiddleAngles.y ), 0.0f );
++		m_PlayerTorsoAngle = torsoAngles;
++	}
++	else if ( s_bWasExternalViewEntity || s_bWasInVehicle )
++	{
++		// Returning from cutscene camera or exiting vehicle: align torso yaw cleanly once
++		m_PlayerTorsoAngle = QAngle( 0.0f, AngleNormalize( originalMiddleAngles.y ), 0.0f );
++		torsoAngles = m_PlayerTorsoAngle;
++	}
++	s_bWasExternalViewEntity = bExternalViewEntity;
+ 
+ 	VMatrix worldFromTorso;
+ 	worldFromTorso.SetupMatrixOrgAngles( m_PlayerTorsoOrigin, torsoAngles );
+ 
+ 	//// Scale translation e.g. to allow big in-game leans with only a small head movement.
+-	//// Clamp HMD movement to a reasonable amount to avoid wallhacks, vis problems, etc.
++	//// Clamp HMD movement horizontally (XY) to avoid wallhacks, while clamping vertical (Z)
++	//// independently so walking/leaning in room-scale or adjusting VR height never squashes player height.
+ 	float limit = vr_translation_limit.GetFloat();
+ 	VMatrix matMideyeZeroFromMideyeCurrent = g_pSourceVR->GetMideyePose();
+ 	Vector viewTranslation = matMideyeZeroFromMideyeCurrent.GetTranslation();
+-	if ( viewTranslation.IsLengthGreaterThan ( limit ) )
++	if ( bInVehicle )
++	{
++		// Center the VR player's head right at vehicle_driver_eyes on entry so standing off-center
++		// in the room never seats them shifted left/back outside the jeep or airboat seat.
++		if ( !s_bWasInVehicle )
++		{
++			s_vecVehicleHmdAnchor = viewTranslation;
++		}
++		viewTranslation -= s_vecVehicleHmdAnchor;
++		float vehLen2D = viewTranslation.Length2D();
++		if ( vehLen2D > 12.0f && vehLen2D > 0.001f )
++		{
++			float scaleVeh = 12.0f / vehLen2D;
++			viewTranslation.x *= scaleVeh;
++			viewTranslation.y *= scaleVeh;
++		}
++		viewTranslation.z = clamp( viewTranslation.z, -10.0f, 12.0f );
++	}
++	else
+ 	{
+-		viewTranslation.NormalizeInPlace();
+-		viewTranslation *= limit;
+-		matMideyeZeroFromMideyeCurrent.SetTranslation( viewTranslation );
++		float len2D = viewTranslation.Length2D();
++		if ( len2D > limit && len2D > 0.001f )
++		{
++			float scale2D = limit / len2D;
++			viewTranslation.x *= scale2D;
++			viewTranslation.y *= scale2D;
++		}
++		viewTranslation.z = clamp( viewTranslation.z, -40.0f, 24.0f );
+ 	}
++	s_bWasInVehicle = bInVehicle;
++	matMideyeZeroFromMideyeCurrent.SetTranslation( viewTranslation );
+ 
+ 	// Now figure out the three principal matrices: m_TorsoFromMideye, m_WorldFromMidEye, m_WorldFromWeapon
+ 	// m_TorsoFromMideye is done so that OverridePlayerMotion knows what to do with WASD.
+@@ -548,6 +632,30 @@ bool CClientVirtualReality::OverrideView ( CViewSetup *pViewMiddle, Vector *pVie
  		*pViewModelOrigin = originalMiddleOrigin;
  	}
  
@@ -505,7 +960,7 @@ index a8da76b..5bfb930 100644
  	m_WorldFromMidEyeNoDebugCam = m_WorldFromMidEye;
  	if ( vr_debug_remote_cam.GetBool() )
  	{
-@@ -620,21 +659,34 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
+@@ -620,22 +728,42 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
  	MatrixAngles( worldFromRightEye.As3x4(),  pViewRight->angles, pViewRight->origin );
  
  	// Find the projection matrices.
@@ -549,9 +1004,17 @@ index a8da76b..5bfb930 100644
 +				pViewMiddle->m_ViewToProjection.m[i][j] = (pViewLeft->m_ViewToProjection.m[i][j] + pViewRight->m_ViewToProjection.m[i][j] ) * 0.5f;
 +			}
  		}
++
++		// Expand frustum-culling FOV wide enough to cover the full asymmetric OpenVR projection
++		// (including extreme horizontal peripheral angles on Quest 3S) so world BSP leaves/props
++		// never pop out into white void at the outer edges. Render projection still uses m_ViewToProjection.
++		pViewLeft->fov = 140.0f;
++		pViewRight->fov = 140.0f;
++		pViewMiddle->fov = 140.0f;
  	}
  
-@@ -690,10 +742,15 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
+ 	switch ( vr_stereo_mono_set_eye.GetInt() )
+@@ -690,12 +818,15 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
  
  	// The aspect ratio of the HMD may be something bizarre (e.g. Rift is 640x800), and the pixels may not be square, so don't use that!
  	static const float fAspectRatio = 4.f/3.f;
@@ -559,19 +1022,56 @@ index a8da76b..5bfb930 100644
 -	float fVFOV = m_fHudHorizontalFov / fAspectRatio;
 -
 -	const float fHudForward = vr_hud_forward.GetFloat();
+-	m_fHudHalfWidth = tan( DEG2RAD( fHFOV * 0.5f ) ) * fHudForward * m_WorldZoomScale;
+-	m_fHudHalfHeight = tan( DEG2RAD( fVFOV * 0.5f ) ) * fHudForward * m_WorldZoomScale;
 +	const bool bMenuOpenForSize = ( !engine || !engine->IsInGame() )
 +		|| ( enginevgui && enginevgui->IsGameUIVisible() )
 +		|| ( g_pMatSystemSurface && g_pMatSystemSurface->IsCursorVisible() );
-+	float fHFOV = bMenuOpenForSize ? Max( m_fHudHorizontalFov, 72.0f ) : m_fHudHorizontalFov;
-+	float fVFOV = fHFOV / fAspectRatio;
-+
-+	const float fHudForward = bMenuOpenForSize
-+		? Min( vr_hud_forward.GetFloat(), 62.0f )
-+		: vr_hud_forward.GetFloat();
- 	m_fHudHalfWidth = tan( DEG2RAD( fHFOV * 0.5f ) ) * fHudForward * m_WorldZoomScale;
- 	m_fHudHalfHeight = tan( DEG2RAD( fVFOV * 0.5f ) ) * fHudForward * m_WorldZoomScale;
++	const float fHFOV = bMenuOpenForSize ? 72.0f : m_fHudHorizontalFov;
++	const float fVFOV = fHFOV / fAspectRatio;
++	const float fHudForward = bMenuOpenForSize ? 62.0f : vr_hud_forward.GetFloat();
++	m_fHudHalfWidth = tan( DEG2RAD( fHFOV * 0.5f ) ) * fHudForward * ( bMenuOpenForSize ? 1.0f : m_WorldZoomScale );
++	m_fHudHalfHeight = bMenuOpenForSize ? m_fHudHalfWidth / fAspectRatio
++		: tan( DEG2RAD( fVFOV * 0.5f ) ) * fHudForward * m_WorldZoomScale;
  
-@@ -757,6 +814,32 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
+ 	QAngle HudAngles;
+ 	switch ( m_hmmMovementActual )
+@@ -736,7 +867,24 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
+ 		MatrixAngles( m_WorldFromWeapon.As3x4(), aimAngles );
+ 		HudAngles[YAW] = aimAngles[YAW];
+ 	}
+-	m_WorldFromHud.SetupMatrixOrgAngles( m_PlayerViewOrigin, HudAngles );
++	if ( bMenuOpenForSize )
++	{
++		const bool inGame = engine && engine->IsInGame();
++		if ( !s_bMenuAnchored || inGame != s_bMenuInGame ||
++			( m_PlayerViewOrigin - s_menuPose.GetTranslation() ).LengthSqr() > 48.f * 48.f )
++		{
++			QAngle facing( clamp( m_PlayerViewAngle[PITCH], -25.f, 25.f ), m_PlayerViewAngle[YAW], 0.f );
++			s_menuPose.SetupMatrixOrgAngles( m_PlayerViewOrigin, facing );
++			s_bMenuInGame = inGame;
++			s_bMenuAnchored = true;
++		}
++		m_WorldFromHud = s_menuPose;
++	}
++	else
++	{
++		s_bMenuAnchored = false;
++		m_WorldFromHud.SetupMatrixOrgAngles( m_PlayerViewOrigin, HudAngles );
++	}
+ 
+ 	// Remember in source X forwards, Y left, Z up.
+ 	// We need to transform to a more conventional X right, Y up, Z backwards before doing the projection.
+@@ -744,7 +892,7 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
+ 	WorldFromHudView./*X vector*/SetForward ( -m_WorldFromHud.GetLeft() );
+ 	WorldFromHudView./*Y vector*/SetLeft    ( m_WorldFromHud.GetUp() );
+ 	WorldFromHudView./*Z vector*/SetUp      ( -m_WorldFromHud.GetForward() );
+-	WorldFromHudView.SetTranslation         ( m_PlayerViewOrigin );
++	WorldFromHudView.SetTranslation         ( m_WorldFromHud.GetTranslation() );
+ 
+ 	VMatrix HudProjection;
+ 	HudProjection.Identity();
+@@ -757,6 +905,32 @@ bool CClientVirtualReality::OverrideStereoView( CViewSetup *pViewMiddle, CViewSe
  	//  when projected (i.e. divide by w) maps to HUD space [-1,1]
  	m_HudProjectionFromWorld = HudProjection * WorldFromHudView.InverseTR();
  
@@ -604,25 +1104,37 @@ index a8da76b..5bfb930 100644
  	return true;
  }
  
-@@ -1064,9 +1147,16 @@ bool CClientVirtualReality::CanOverlayHudQuad()
+@@ -1044,6 +1218,17 @@ void CClientVirtualReality::CancelTorsoTransformOverride()
+ 	m_bOverrideTorsoAngle = false;
+ }
+ 
++void CClientVirtualReality::AddTorsoYaw( float flDeltaYaw )
++{
++	if ( !m_bOverrideTorsoAngle && fabsf( flDeltaYaw ) > 1e-4f )
++	{
++		m_PlayerTorsoAngle[YAW] = AngleNormalize( m_PlayerTorsoAngle[YAW] + flDeltaYaw );
++		m_PlayerTorsoAngle[PITCH] = 0.0f;
++		m_PlayerTorsoAngle[ROLL] = 0.0f;
++		m_bMotionUpdated = true;
++	}
++}
++
+ 
+ bool CClientVirtualReality::CanOverlayHudQuad()
+ {
+@@ -1064,9 +1249,10 @@ bool CClientVirtualReality::CanOverlayHudQuad()
  // --------------------------------------------------------------------
  void CClientVirtualReality::GetHUDBounds( Vector *pViewer, Vector *pUL, Vector *pUR, Vector *pLL, Vector *pLR )
  {
-+	const bool bMenuOpenForDist = ( !engine || !engine->IsInGame() )
-+		|| ( enginevgui && enginevgui->IsGameUIVisible() )
-+		|| ( g_pMatSystemSurface && g_pMatSystemSurface->IsCursorVisible() );
-+	const float fHudForward = bMenuOpenForDist
-+		? Min( vr_hud_forward.GetFloat(), 62.0f )
-+		: vr_hud_forward.GetFloat();
-+
++	const float fHudForward = s_bMenuAnchored ? 62.0f : vr_hud_forward.GetFloat();
  	Vector vHalfWidth = m_WorldFromHud.GetLeft() * -m_fHudHalfWidth;
  	Vector vHalfHeight = m_WorldFromHud.GetUp() * m_fHudHalfHeight;
 -	Vector vHUDOrigin = m_PlayerViewOrigin + m_WorldFromHud.GetForward() * vr_hud_forward.GetFloat();
-+	Vector vHUDOrigin = m_PlayerViewOrigin + m_WorldFromHud.GetForward() * fHudForward;
++	Vector vHUDOrigin = m_WorldFromHud.GetTranslation() + m_WorldFromHud.GetForward() * fHudForward;
  
  	*pViewer = m_PlayerViewOrigin;
  	*pUL = vHUDOrigin - vHalfWidth + vHalfHeight;
-@@ -1100,7 +1190,12 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
+@@ -1100,7 +1286,12 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
  		{
  			mymat = materials->FindMaterial( "vgui/inworldui_opaque", TEXTURE_GROUP_VGUI );
  		}
@@ -636,15 +1148,19 @@ index a8da76b..5bfb930 100644
  
  		IMesh *pMesh = pRenderContext->GetDynamicMesh( true, NULL, NULL, mymat );
  
-@@ -1125,6 +1220,7 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
+@@ -1125,9 +1316,10 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
  
  		meshBuilder.End();
  		pMesh->Draw();
 +		mymat->DecrementReferenceCount();
  	}
  
- 	if( bBlackout )
-@@ -1137,6 +1233,9 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
+-	if( bBlackout )
++	if( bBlackout && !s_bMenuAnchored )
+ 	{
+ 		Vector vbUL, vbUR, vbLL, vbLR;
+ 		// "Reflect" the HUD bounds through the viewer to find the ones behind the head.
+@@ -1137,6 +1329,9 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
  		vbLR = 2 * vHead - vUL;
  
  		IMaterial *mymat = materials->FindMaterial( "vgui/black", TEXTURE_GROUP_VGUI );
@@ -654,7 +1170,7 @@ index a8da76b..5bfb930 100644
  		IMesh *pMesh = pRenderContext->GetDynamicMesh( true, NULL, NULL, mymat );
  
  		// Tube around the outside.
-@@ -1193,6 +1292,7 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
+@@ -1193,6 +1388,7 @@ void CClientVirtualReality::RenderHUDQuad( bool bBlackout, bool bTranslucent )
  
  		meshBuilder.End();
  		pMesh->Draw();
@@ -662,7 +1178,7 @@ index a8da76b..5bfb930 100644
  	}
  }
  
-@@ -1213,7 +1313,12 @@ float CClientVirtualReality::GetZoomedModeMagnification()
+@@ -1213,7 +1409,12 @@ float CClientVirtualReality::GetZoomedModeMagnification()
  bool CClientVirtualReality::ProcessCurrentTrackingState( float fGameFOV )
  {
  	m_WorldZoomScale = 1.0f;
@@ -675,7 +1191,7 @@ index a8da76b..5bfb930 100644
  	{
  		// To compensate for the lack of pixels on most HUDs, let's grow this a bit.
  		// Remember that MORE zoom equals LESS fov!
-@@ -1278,6 +1383,28 @@ bool CClientVirtualReality::ShouldRenderHUDInWorld()
+@@ -1278,6 +1479,28 @@ bool CClientVirtualReality::ShouldRenderHUDInWorld()
  // --------------------------------------------------------------------
  void CClientVirtualReality::OverrideViewModelTransform( Vector & vmorigin, QAngle & vmangles, bool bUseLargeOverride ) 
  {
@@ -704,7 +1220,7 @@ index a8da76b..5bfb930 100644
  	Vector vForward, vRight, vUp;
  	AngleVectors( vmangles, &vForward, &vRight, &vUp );
  
-@@ -1366,6 +1493,13 @@ void CClientVirtualReality::Activate()
+@@ -1366,6 +1589,13 @@ void CClientVirtualReality::Activate()
  	if( !g_pSourceVR )
  		return;
  
@@ -718,7 +1234,7 @@ index a8da76b..5bfb930 100644
  	// These checks don't apply if we're in VR mode because Steam said so.
  	if ( !ShouldForceVRActive() )
  	{
-@@ -1432,7 +1566,8 @@ void CClientVirtualReality::Activate()
+@@ -1432,7 +1662,8 @@ void CClientVirtualReality::Activate()
  	mat_vsync.SetValue( 0 );
  #endif
  
@@ -728,7 +1244,12 @@ index a8da76b..5bfb930 100644
  	int nViewportWidth, nViewportHeight;
  
  	g_pSourceVR->GetViewportBounds( ISourceVirtualReality::VREye_Left, NULL, NULL, &nViewportWidth, &nViewportHeight );
-@@ -1462,6 +1597,10 @@ void CClientVirtualReality::Deactivate()
+@@ -1458,10 +1689,15 @@ void CClientVirtualReality::Activate()
+ 
+ void CClientVirtualReality::Deactivate()
+ {
++	s_bMenuAnchored = false;
+ 	// can't deactivate when we aren't active
  	if( !UseVR() )
  		return;
  
@@ -739,6 +1260,254 @@ index a8da76b..5bfb930 100644
  	g_pSourceVR->Deactivate();
  
  	g_pMatSystemSurface->ForceScreenSizeOverride(false, 0, 0 );
+diff --git a/src/game/client/client_virtualreality.h b/src/game/client/client_virtualreality.h
+index 9aadfeb..ab31033 100644
+--- a/src/game/client/client_virtualreality.h
++++ b/src/game/client/client_virtualreality.h
+@@ -83,6 +83,7 @@ public:
+ 	bool CurrentlyZoomed();
+ 	void OverrideTorsoTransform( const Vector & position, const QAngle & angles ) ;
+ 	void CancelTorsoTransformOverride( ) ;
++	void AddTorsoYaw( float flDeltaYaw );
+ 	bool CanOverlayHudQuad();
+ 	void GetHUDBounds( Vector *pViewer, Vector *pUL, Vector *pUR, Vector *pLL, Vector *pLR );
+ 	void RenderHUDQuad( bool bBlackout, bool bTranslucent );
+@@ -93,6 +94,7 @@ public:
+ 	float GetHUDDistance();
+ 	bool ShouldRenderHUDInWorld();
+ 	const VMatrix & GetWorldFromMidEye() const { return m_WorldFromMidEyeNoDebugCam; }
++	const VMatrix & GetTorsoFromMideye() const { return m_TorsoFromMideye; }
+ 	void OverrideViewModelTransform( Vector & vmorigin, QAngle & vmangles, bool bUseLargeOverride );
+ 	void AlignTorsoAndViewToWeapon();
+ 	void PostProcessFrame( StereoEye_t eEye );
+diff --git a/src/game/client/hl2/c_vehicle_airboat.cpp b/src/game/client/hl2/c_vehicle_airboat.cpp
+index 1672037..3e3775e 100644
+--- a/src/game/client/hl2/c_vehicle_airboat.cpp
++++ b/src/game/client/hl2/c_vehicle_airboat.cpp
+@@ -27,6 +27,7 @@
+ #include "c_basehlplayer.h"
+ #include "vgui_controls/Controls.h"
+ #include "vgui/ISurface.h"
++#include "sourcevr/isourcevirtualreality.h"
+ 
+ // memdbgon must be the last include file in a .cpp file!!!
+ #include "tier0/memdbgon.h"
+@@ -84,7 +85,7 @@ public:
+ 
+ 	// IClientVehicle
+ 	virtual void UpdateViewAngles( C_BasePlayer *pLocalPlayer, CUserCmd *pCmd );
+-	virtual void OnEnteredVehicle( C_BasePlayer *pPlayer );
++	virtual void OnEnteredVehicle( C_BaseCombatCharacter *pPassenger ) override;
+ 	virtual int GetPrimaryAmmoType() const;
+ 	virtual int GetPrimaryAmmoClip() const;
+ 	virtual bool PrimaryAmmoUsesClips() const;
+@@ -241,6 +242,10 @@ void C_PropAirboat::DrawHudElements( )
+ {
+ 	BaseClass::DrawHudElements();
+ 
++	// In VR, CHudVehicle draws a crisp centered crosshair on the HUD quad
++	if ( UseVR() )
++		return;
++
+ 	MDLCACHE_CRITICAL_SECTION();
+ 
+ 	CHudTexture *pIcon = gHUD.GetIcon( IsX360() ? "crosshair_default" : "plushair" );
+@@ -347,6 +352,9 @@ void C_PropAirboat::UpdateViewAngles( C_BasePlayer *pLocalPlayer, CUserCmd *pCmd
+ //-----------------------------------------------------------------------------
+ void C_PropAirboat::DampenEyePosition( Vector &vecVehicleEyePos, QAngle &vecVehicleEyeAngles )
+ {
++	if ( UseVR() )
++		return;
++
+ 	// Get the frametime. (Check to see if enough time has passed to warrent dampening).
+ 	float flFrameTime = gpGlobals->frametime;
+ 	if ( flFrameTime < AIRBOAT_FRAMETIME_MIN )
+@@ -476,12 +484,18 @@ void C_PropAirboat::DampenUpMotion( Vector &vecVehicleEyePos, QAngle &vecVehicle
+ //-----------------------------------------------------------------------------
+ // Purpose: 
+ //-----------------------------------------------------------------------------
+-void C_PropAirboat::OnEnteredVehicle( C_BasePlayer *pPlayer )
++void C_PropAirboat::OnEnteredVehicle( C_BaseCombatCharacter *pPassenger )
+ {
++	if ( pPassenger != C_BasePlayer::GetLocalPlayer() )
++		return;
++
++	BaseClass::OnEnteredVehicle( pPassenger );
++	m_flViewAngleDeltaTime = 0.0f;
+ 	int eyeAttachmentIndex = LookupAttachment( "vehicle_driver_eyes" );
+ 	Vector vehicleEyeOrigin;
+ 	QAngle vehicleEyeAngles;
+-	GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles );
++	if ( eyeAttachmentIndex <= 0 || !GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles ) )
++		vehicleEyeOrigin = GetAbsOrigin();
+ 
+ 	m_vecLastEyeTarget = vehicleEyeOrigin;
+ 	m_vecLastEyePos = vehicleEyeOrigin;
+@@ -525,7 +539,8 @@ void C_PropAirboat::UpdateHeadlight()
+ 
+ 		Vector vecLightPos;
+ 		QAngle angLightDir;
+-		GetAttachment(nHeadlightIndex, vecLightPos, angLightDir);
++		if ( nHeadlightIndex <= 0 || !GetAttachment( nHeadlightIndex, vecLightPos, angLightDir ) )
++			return;
+ 
+ 		Vector vecLightDir, vecLightRight, vecLightUp;
+ 		AngleVectors( angLightDir, &vecLightDir, &vecLightRight, &vecLightUp );
+diff --git a/src/game/client/hl2/fx_hl2_tracers.cpp b/src/game/client/hl2/fx_hl2_tracers.cpp
+index c252937..88d92a4 100644
+--- a/src/game/client/hl2/fx_hl2_tracers.cpp
++++ b/src/game/client/hl2/fx_hl2_tracers.cpp
+@@ -432,25 +432,48 @@ void CreateMuzzleflashELight( const Vector &origin, int exponent, int nMinRadius
+ //-----------------------------------------------------------------------------
+ // Airboat muzzle flashes
+ //-----------------------------------------------------------------------------
+-void MuzzleFlash_Airboat( ClientEntityHandle_t hEntity, int attachmentIndex )
++void MuzzleFlash_Airboat( ClientEntityHandle_t hEntity, int attachmentIndex, const Vector *pFallbackOrigin = NULL, const Vector *pFallbackDir = NULL )
+ {
+ 	VPROF_BUDGET( "MuzzleFlash_Airboat", VPROF_BUDGETGROUP_PARTICLE_RENDERING );
+ 
+-	CSmartPtr<CLocalSpaceEmitter> pSimple = CLocalSpaceEmitter::Create( "MuzzleFlash", hEntity, attachmentIndex );
++	matrix3x4_t matAttach;
++	bool bHasAttach = FX_GetAttachmentTransform( hEntity, attachmentIndex, matAttach );
++	Vector vecWorldOrigin = vec3_origin;
++	Vector vecWorldFwd( 1, 0, 0 );
++	if ( bHasAttach )
++	{
++		MatrixGetColumn( matAttach, 3, &vecWorldOrigin );
++		MatrixGetColumn( matAttach, 0, &vecWorldFwd );
++	}
++	else if ( pFallbackOrigin && pFallbackOrigin->LengthSqr() > 0.01f )
++	{
++		vecWorldOrigin = *pFallbackOrigin;
++		if ( pFallbackDir && pFallbackDir->LengthSqr() > 0.01f )
++			vecWorldFwd = *pFallbackDir;
++	}
++	else
++	{
++		return;
++	}
++
++	CSmartPtr<CSimpleEmitter> pSimple = CSimpleEmitter::Create( "MuzzleFlash_Airboat" );
++	if ( !pSimple )
++		return;
++	pSimple->SetSortOrigin( vecWorldOrigin );
+ 
+ 	SimpleParticle *pParticle;
+-	Vector			forward(1,0,0), offset; //NOTENOTE: All coords are in local space
++	Vector offset;
+ 
+-	float flScale = random->RandomFloat( 0.75f, IsXbox() ? 2.0f : 2.5f );
++	float flScale = random->RandomFloat( 0.9f, 2.2f );
+ 
+ 	PMaterialHandle pMuzzle[2];
+ 	pMuzzle[0] = pSimple->GetPMaterial( "effects/combinemuzzle1" );
+-	pMuzzle[1] = pSimple->GetPMaterial( "effects/combinemuzzle2" );
++	pMuzzle[1] = pSimple->GetPMaterial( "effects/combinemuzzle2_nocull" );
+ 
+-	// Flash
+-	for ( int i = 1; i < 7; i++ )
++	// Bright blue-white combine muzzle flash visible at 90Hz VR
++	for ( int i = 1; i < 6; i++ )
+ 	{
+-		offset = (forward * (i*6.0f*flScale));
++		offset = vecWorldOrigin + ( vecWorldFwd * ( i * 5.0f * flScale ) );
+ 
+ 		pParticle = (SimpleParticle *) pSimple->AddParticle( sizeof( SimpleParticle ), pMuzzle[random->RandomInt(0,1)], offset );
+ 			
+@@ -458,61 +481,46 @@ void MuzzleFlash_Airboat( ClientEntityHandle_t hEntity, int attachmentIndex )
+ 			return;
+ 
+ 		pParticle->m_flLifetime		= 0.0f;
+-		pParticle->m_flDieTime		= IsXbox() ? 0.0001f : 0.01f;
++		pParticle->m_flDieTime		= 0.065f;
+ 
+-		pParticle->m_vecVelocity.Init();
++		pParticle->m_vecVelocity	= vecWorldFwd * 120.0f;
+ 
+ 		pParticle->m_uchColor[0]	= 255;
+ 		pParticle->m_uchColor[1]	= 255;
+ 		pParticle->m_uchColor[2]	= 255;
+ 
+ 		pParticle->m_uchStartAlpha	= 255;
+-		pParticle->m_uchEndAlpha	= 128;
++		pParticle->m_uchEndAlpha	= 0;
+ 
+-		pParticle->m_uchStartSize	= ( (random->RandomFloat( 6.0f, 8.0f ) * (9-(i))/7) * flScale );
+-		pParticle->m_uchEndSize		= pParticle->m_uchStartSize;
++		pParticle->m_uchStartSize	= ( (random->RandomFloat( 7.0f, 10.0f ) * (9-(i))/7) * flScale );
++		pParticle->m_uchEndSize		= pParticle->m_uchStartSize * 0.5f;
+ 		pParticle->m_flRoll			= random->RandomInt( 0, 360 );
+ 		pParticle->m_flRollDelta	= 0.0f;
+ 	}
+ 
+-	// Tack on the smoke
+-	pParticle = (SimpleParticle *) pSimple->AddParticle( sizeof( SimpleParticle ), pSimple->GetPMaterial( "sprites/ar2_muzzle1" ), vec3_origin );
++	// Muzzle flare core
++	pParticle = (SimpleParticle *) pSimple->AddParticle( sizeof( SimpleParticle ), pMuzzle[0], vecWorldOrigin + vecWorldFwd * 4.0f );
+ 		
+-	if ( pParticle == NULL )
+-		return;
+-
+-	pParticle->m_flLifetime		= 0.0f;
+-	pParticle->m_flDieTime		= 0.05f;
+-
+-	pParticle->m_vecVelocity.Init();
+-
+-	pParticle->m_uchColor[0]	= 255;
+-	pParticle->m_uchColor[1]	= 255;
+-	pParticle->m_uchColor[2]	= 255;
+-
+-	pParticle->m_uchStartAlpha	= 255;
+-	pParticle->m_uchEndAlpha	= 128;
+-
+-	pParticle->m_uchStartSize	= random->RandomFloat( 16.0f, 24.0f );
+-	pParticle->m_uchEndSize		= pParticle->m_uchStartSize;
+-	
+-	float spokePos = random->RandomInt( 0, 5 );
+-
+-	pParticle->m_flRoll			= (360.0/6.0f)*spokePos;
+-	pParticle->m_flRollDelta	= 0.0f;
++	if ( pParticle != NULL )
++	{
++		pParticle->m_flLifetime		= 0.0f;
++		pParticle->m_flDieTime		= 0.085f;
++		pParticle->m_vecVelocity	= vecWorldFwd * 40.0f;
++		pParticle->m_uchColor[0]	= 220;
++		pParticle->m_uchColor[1]	= 245;
++		pParticle->m_uchColor[2]	= 255;
++		pParticle->m_uchStartAlpha	= 255;
++		pParticle->m_uchEndAlpha	= 0;
++		pParticle->m_uchStartSize	= random->RandomFloat( 16.0f, 24.0f );
++		pParticle->m_uchEndSize		= 4.0f;
++		pParticle->m_flRoll			= random->RandomInt( 0, 360 );
++		pParticle->m_flRollDelta	= 0.0f;
++	}
+ 	
+ #ifndef _XBOX
+-	// Grab the origin out of the transform for the attachment
+ 	if ( muzzleflash_light.GetInt() )
+ 	{
+-		// If the client hasn't seen this entity yet, bail.
+-		matrix3x4_t	matAttachment;
+-		if ( FX_GetAttachmentTransform( hEntity, attachmentIndex, matAttachment ) )
+-		{
+-			Vector		origin;
+-			MatrixGetColumn( matAttachment, 3, &origin );
+-			CreateMuzzleflashELight( origin, 5, 64, 128, hEntity );
+-		}
++		CreateMuzzleflashELight( vecWorldOrigin, 5, 64, 140, hEntity );
+ 	}
+ #endif
+ }
+@@ -522,7 +530,7 @@ void MuzzleFlash_Airboat( ClientEntityHandle_t hEntity, int attachmentIndex )
+ //-----------------------------------------------------------------------------
+ void AirboatMuzzleFlashCallback( const CEffectData &data )
+ {
+-	MuzzleFlash_Airboat( data.m_hEntity, data.m_nAttachmentIndex );
++	MuzzleFlash_Airboat( data.m_hEntity, data.m_nAttachmentIndex, &data.m_vOrigin, &data.m_vNormal );
+ }
+ 
+ DECLARE_CLIENT_EFFECT( "AirboatMuzzleFlash", AirboatMuzzleFlashCallback );
 diff --git a/src/game/client/hl2/hud_quickinfo.cpp b/src/game/client/hl2/hud_quickinfo.cpp
 index 7f4cb92..25545f7 100644
 --- a/src/game/client/hl2/hud_quickinfo.cpp
@@ -1529,7 +2298,7 @@ index bac7584..30e0c0d 100644
  
  inline C_HL2MP_Player *ToHL2MPPlayer( CBaseEntity *pEntity )
 diff --git a/src/game/client/hud_crosshair.cpp b/src/game/client/hud_crosshair.cpp
-index fc7714f..89a54ea 100644
+index fc7714f..4ebdd06 100644
 --- a/src/game/client/hud_crosshair.cpp
 +++ b/src/game/client/hud_crosshair.cpp
 @@ -17,6 +17,9 @@
@@ -1542,64 +2311,282 @@ index fc7714f..89a54ea 100644
  
  #ifdef SIXENSE
  #include "sixense/in_sixense.h"
-@@ -82,6 +85,11 @@ bool CHudCrosshair::ShouldDraw( void )
+@@ -82,6 +85,15 @@ bool CHudCrosshair::ShouldDraw( void )
  {
  	bool bNeedsDraw;
  
 +#ifdef HL2MP
-+	if ( UseVR() && !hl2vr_2d_crosshair.GetBool() )
-+		return false;
++	{
++		C_BasePlayer *pVRPlr = C_BasePlayer::GetLocalPlayer();
++		const bool bInVehicle = ( pVRPlr && pVRPlr->GetVehicle() != NULL );
++		if ( UseVR() && !hl2vr_2d_crosshair.GetBool() && !bInVehicle )
++			return false;
++	}
 +#endif
 +
  	if ( m_bHideCrosshair )
  		return false;
  
+@@ -165,7 +177,7 @@ void CHudCrosshair::GetDrawPosition ( float *pX, float *pY, bool *pbBehindCamera
+ 		Vector vecStart;
+ 		Vector vecEnd;
+ 
+-		if ( UseVR() )
++		if ( UseVR() && pPlayer->GetVehicle() == NULL )
+ 		{
+ 			// These are the correct values to use, but they lag the high-speed view data...
+ 			vecStart = pPlayer->Weapon_ShootPosition();
+diff --git a/src/game/client/hud_hintdisplay.cpp b/src/game/client/hud_hintdisplay.cpp
+index 5dae522..513d28a 100644
+--- a/src/game/client/hud_hintdisplay.cpp
++++ b/src/game/client/hud_hintdisplay.cpp
+@@ -5,6 +5,9 @@
+ //=============================================================================
+ 
+ #include "cbase.h"
++#ifdef HL2MP
++#include "sourcevr/isourcevirtualreality.h"
++#endif
+ #include "hud.h"
+ #include "hudelement.h"
+ #include "hud_macros.h"
+@@ -457,6 +460,19 @@ bool CHudHintKeyDisplay::SetHintText( const char *text )
+ 	if ( text == NULL || text[0] == L'\0' )
+ 		return false;
+ 
++#ifdef HL2MP
++	// Match the action names rather than keyboard keys. SteamVR bindings can be remapped.
++	if ( UseVR() )
++	{
++		if ( !Q_stricmp( text, "#Valve_Hint_CraneKeys" ) )
++			text = "Move stick   Turn / extend arm\nTrigger   Pick up or drop\nUse   Leave crane";
++		else if ( !Q_stricmp( text, "#Valve_Hint_BoatKeys" ) )
++			text = "Move stick   Throttle / steer\nFire   Shoot when armed\nUse   Leave boat";
++		else if ( !Q_stricmp( text, "#Valve_Hint_JeepKeys" ) )
++			text = "Move stick   Drive / steer\nSprint   Boost     Jump   Brake\nFire / Alt fire   Shoot / charge\nUse   Leave jeep";
++	}
++#endif
++
+ 	// clear the existing text
+ 	for (int i = 0; i < m_Labels.Count(); i++)
+ 	{
+diff --git a/src/game/client/hud_vehicle.cpp b/src/game/client/hud_vehicle.cpp
+index e224df6..565629b 100644
+--- a/src/game/client/hud_vehicle.cpp
++++ b/src/game/client/hud_vehicle.cpp
+@@ -14,6 +14,7 @@
+ #include <vgui/ISurface.h>
+ #include "iclientvehicle.h"
+ #include "c_prop_vehicle.h"
++#include "sourcevr/isourcevirtualreality.h"
+ 
+ // memdbgon must be the last include file in a .cpp file!!!
+ #include "tier0/memdbgon.h"
+@@ -36,7 +37,10 @@ void CHudVehicle::ApplySchemeSettings( IScheme *scheme )
+ 	BaseClass::ApplySchemeSettings( scheme );
+ 
+ 	SetPaintBackgroundEnabled( false );
+-	SetForceStereoRenderToFrameBuffer( true );
++	if ( !UseVR() )
++	{
++		SetForceStereoRenderToFrameBuffer( true );
++	}
+ }
+ 
+ //-----------------------------------------------------------------------------
+@@ -86,5 +90,37 @@ void CHudVehicle::Paint( void )
+ 
+ 	// Vehicle-based hud...
+ 	v->DrawHudElements();
++
++	// In VR, always draw a crisp centered aiming crosshair for jeep & airboat guns
++	if ( UseVR() && vgui::surface() )
++	{
++		int w = GetWide();
++		int h = GetTall();
++		if ( w <= 0 || h <= 0 )
++		{
++			vgui::surface()->GetScreenSize( w, h );
++		}
++		const int cx = w / 2;
++		const int cy = h / 2;
++		const int gap = 7;
++		const int arm = 12;
++		const int thick = 2;
++
++		// Dark outline for contrast against bright sky/water
++		vgui::surface()->DrawSetColor( 0, 0, 0, 190 );
++		vgui::surface()->DrawFilledRect( cx - gap - arm - 1, cy - thick / 2 - 1, cx - gap + 1, cy + thick / 2 + 1 );
++		vgui::surface()->DrawFilledRect( cx + gap - 1, cy - thick / 2 - 1, cx + gap + arm + 1, cy + thick / 2 + 1 );
++		vgui::surface()->DrawFilledRect( cx - thick / 2 - 1, cy - gap - arm - 1, cx + thick / 2 + 1, cy - gap + 1 );
++		vgui::surface()->DrawFilledRect( cx - thick / 2 - 1, cy + gap - 1, cx + thick / 2 + 1, cy + gap + arm + 1 );
++		vgui::surface()->DrawFilledRect( cx - 2, cy - 2, cx + 3, cy + 3 );
++
++		// Bright HEV amber crosshair arms + center dot
++		vgui::surface()->DrawSetColor( 255, 210, 64, 240 );
++		vgui::surface()->DrawFilledRect( cx - gap - arm, cy - thick / 2, cx - gap, cy + thick / 2 );
++		vgui::surface()->DrawFilledRect( cx + gap, cy - thick / 2, cx + gap + arm, cy + thick / 2 );
++		vgui::surface()->DrawFilledRect( cx - thick / 2, cy - gap - arm, cx + thick / 2, cy - gap );
++		vgui::surface()->DrawFilledRect( cx - thick / 2, cy + gap, cx + thick / 2, cy + gap + arm );
++		vgui::surface()->DrawFilledRect( cx - 1, cy - 1, cx + 2, cy + 2 );
++	}
+ }
+ 
 diff --git a/src/game/client/in_main.cpp b/src/game/client/in_main.cpp
-index 2f3e255..377852c 100644
+index 2f3e255..6d96a68 100644
 --- a/src/game/client/in_main.cpp
 +++ b/src/game/client/in_main.cpp
-@@ -31,6 +31,9 @@
+@@ -31,6 +31,10 @@
  #endif
  
  #include "client_virtualreality.h"
 +#ifdef HL2MP
 +#include "hl2coop_vr/hl2coop_vr.h"
++#include "hl2coop_vr/hl2coop_vr_input.h"
 +#endif
  #include "sourcevr/isourcevirtualreality.h"
  
  // NVNT Include
-@@ -1241,6 +1244,13 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
- 
- 		if ( UseVR() )
+@@ -1088,21 +1092,58 @@ void CInput::ExtraMouseSample( float frametime, bool active )
+ 		C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
+ 		if( pPlayer && !pPlayer->GetVehicle() )
  		{
+-			QAngle curViewangles, newViewangles;
+-			Vector curMotion, newMotion;
+-			engine->GetViewAngles( curViewangles );
+-			curMotion.Init ( 
+-				cmd->forwardmove,
+-				cmd->sidemove,
+-				cmd->upmove );
+-			g_ClientVirtualReality.OverridePlayerMotion ( frametime, originalViewangles, curViewangles, curMotion, &newViewangles, &newMotion );
+-			engine->SetViewAngles( newViewangles );
+-			cmd->forwardmove = newMotion[0];
+-			cmd->sidemove = newMotion[1];
+-			cmd->upmove = newMotion[2];
+-
+-			cmd->viewangles = newViewangles;
+-			prediction->SetLocalViewAngles( cmd->viewangles );
 +#ifdef HL2MP
++			bool bHandledByCoopVR = false;
 +			if ( g_pSourceVR == &g_Hl2CoopVR )
 +			{
-+				g_Hl2CoopVR.ApplyControllerInput( input_sample_frametime, cmd );
-+				engine->SetViewAngles( cmd->viewangles );
-+			}
-+#endif
- 			C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
- 			if( pPlayer && !pPlayer->GetVehicle() )
- 			{
-@@ -1252,6 +1262,17 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
- 					cmd->sidemove,
- 					cmd->upmove );
- 				g_ClientVirtualReality.OverridePlayerMotion ( input_sample_frametime, originalViewangles, curViewangles, curMotion, &newViewangles, &newMotion );
-+#ifdef HL2MP
-+				if ( g_pSourceVR == &g_Hl2CoopVR )
++				bool bHasVRControllers = g_Hl2CoopVRInput.IsUsingIVRInput()
++					|| g_Hl2CoopVR.GetHandState( HL2VR_HAND_LEFT ).bValid
++					|| g_Hl2CoopVR.GetHandState( HL2VR_HAND_RIGHT ).bValid;
++
++				if ( bHasVRControllers )
 +				{
++					// Never run legacy DK1 OverridePlayerMotion in ExtraMouseSample when 6DoF VR
++					// controllers are active; keep roll=0 and clamped pitch so WalkMove's
++					// forward/right horizontal basis stays strictly orthogonal.
++					QAngle newViewangles = cmd->viewangles;
 +					Vector vHandOrigin;
 +					QAngle angHandAngles;
 +					if ( g_Hl2CoopVR.GetLastWorldHandAim( vHandOrigin, angHandAngles ) )
 +					{
 +						newViewangles = angHandAngles;
 +					}
++					else
++					{
++						MatrixAngles( g_ClientVirtualReality.GetWorldFromMidEye().As3x4(), newViewangles );
++					}
++					newViewangles.x = clamp( AngleNormalize( newViewangles.x ), -85.0f, 85.0f );
++					newViewangles.y = AngleNormalize( newViewangles.y );
++					newViewangles.z = 0.0f;
++					engine->SetViewAngles( newViewangles );
++					cmd->viewangles = newViewangles;
++					prediction->SetLocalViewAngles( cmd->viewangles );
++					bHandledByCoopVR = true;
 +				}
++			}
++			if ( !bHandledByCoopVR )
 +#endif
- 				engine->SetViewAngles( newViewangles );
- 				cmd->forwardmove = newMotion[0];
- 				cmd->sidemove = newMotion[1];
++			{
++				QAngle curViewangles, newViewangles;
++				Vector curMotion, newMotion;
++				engine->GetViewAngles( curViewangles );
++				curMotion.Init ( 
++					cmd->forwardmove,
++					cmd->sidemove,
++					cmd->upmove );
++				g_ClientVirtualReality.OverridePlayerMotion ( frametime, originalViewangles, curViewangles, curMotion, &newViewangles, &newMotion );
++				engine->SetViewAngles( newViewangles );
++				cmd->forwardmove = newMotion[0];
++				cmd->sidemove = newMotion[1];
++				cmd->upmove = newMotion[2];
++
++				cmd->viewangles = newViewangles;
++				prediction->SetLocalViewAngles( cmd->viewangles );
++			}
+ 		}
+ 	}
+ 
+@@ -1242,6 +1283,65 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
+ 		if ( UseVR() )
+ 		{
+ 			C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
++#ifdef HL2MP
++			if ( g_pSourceVR == &g_Hl2CoopVR )
++			{
++				g_Hl2CoopVR.ApplyControllerInput( input_sample_frametime, cmd );
++				if ( pPlayer && !pPlayer->GetVehicle() )
++				{
++					bool bHasVRControllers = g_Hl2CoopVRInput.IsUsingIVRInput()
++						|| g_Hl2CoopVR.GetHandState( HL2VR_HAND_LEFT ).bValid
++						|| g_Hl2CoopVR.GetHandState( HL2VR_HAND_RIGHT ).bValid;
++
++					if ( bHasVRControllers )
++					{
++						// 6DoF VR controllers already rotated (forwardmove, sidemove) once into aimYaw
++						// and applied snap/smooth turning directly via CClientVirtualReality::AddTorsoYaw.
++						// Skip legacy DK1 OverridePlayerMotion so it never double-rotates motion or
++						// drifts torso yaw when moving the right hand.
++						QAngle newViewangles = cmd->viewangles;
++						Vector vHandOrigin;
++						QAngle angHandAngles;
++						if ( g_Hl2CoopVR.GetLastWorldHandAim( vHandOrigin, angHandAngles ) )
++						{
++							newViewangles = angHandAngles;
++						}
++						else
++						{
++							MatrixAngles( g_ClientVirtualReality.GetWorldFromMidEye().As3x4(), newViewangles );
++						}
++						// CRITICAL: Zero roll and clamp pitch so CGameMovement::WalkMove's
++						// AngleVectors(viewangles) produces strictly orthogonal horizontal
++						// forward & right vectors regardless of controller twist/tilt!
++						newViewangles.x = clamp( AngleNormalize( newViewangles.x ), -85.0f, 85.0f );
++						newViewangles.y = AngleNormalize( newViewangles.y );
++						newViewangles.z = 0.0f;
++						cmd->viewangles = newViewangles;
++						engine->SetViewAngles( newViewangles );
++					}
++					else
++					{
++						QAngle curViewangles, newViewangles;
++						Vector curMotion, newMotion;
++						engine->GetViewAngles( curViewangles );
++						curMotion.Init( cmd->forwardmove, cmd->sidemove, cmd->upmove );
++						g_ClientVirtualReality.OverridePlayerMotion( input_sample_frametime, originalViewangles, curViewangles, curMotion, &newViewangles, &newMotion );
++						engine->SetViewAngles( newViewangles );
++						cmd->forwardmove = newMotion[0];
++						cmd->sidemove = newMotion[1];
++						cmd->upmove = newMotion[2];
++						cmd->viewangles = newViewangles;
++					}
++				}
++				else
++				{
++					Vector vPos;
++					g_ClientVirtualReality.GetTorsoRelativeAim( &vPos, &cmd->viewangles );
++					engine->SetViewAngles( cmd->viewangles );
++				}
++			}
++			else
++#endif
+ 			if( pPlayer && !pPlayer->GetVehicle() )
+ 			{
+ 				QAngle curViewangles, newViewangles;
 diff --git a/src/game/client/view.cpp b/src/game/client/view.cpp
 index de0c0b0..4b6e87c 100644
 --- a/src/game/client/view.cpp
@@ -1650,10 +2637,10 @@ index de0c0b0..4b6e87c 100644
  	    if( gl_clear_randomcolor.GetBool() )
  	    {
 diff --git a/src/game/client/viewrender.cpp b/src/game/client/viewrender.cpp
-index b4011e2..d68ff40 100644
+index b4011e2..4799710 100644
 --- a/src/game/client/viewrender.cpp
 +++ b/src/game/client/viewrender.cpp
-@@ -53,6 +53,12 @@
+@@ -53,6 +53,13 @@
  #include "clientmode_shared.h"
  #include "sourcevr/isourcevirtualreality.h"
  #include "client_virtualreality.h"
@@ -1661,12 +2648,13 @@ index b4011e2..d68ff40 100644
 +#include "hl2coop_vr/hl2coop_vr.h"
 +#include "hl2coop_vr/hl2coop_vr_hands.h"
 +#include "hl2coop_vr/hl2coop_vr_input.h"
++#include "hl2coop_vr/hl2coop_vr_menu.h"
 +#include "hl2coop_vr/hl2coop_vr_scope.h"
 +#endif
  #ifdef TF_CLIENT_DLL
  #include "tf/c_tf_player.h"
  #endif
-@@ -84,6 +90,17 @@
+@@ -84,6 +91,17 @@
  #include "tier0/memdbgon.h"
  
  
@@ -1684,7 +2672,7 @@ index b4011e2..d68ff40 100644
  static void testfreezeframe_f( void )
  {
  	view->FreezeFrame( 3.0 );
-@@ -1058,6 +1075,14 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
+@@ -1058,6 +1076,14 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
  #endif
  
  	bool bShouldDrawPlayerViewModel = ShouldDrawViewModel( drawViewmodel );
@@ -1699,7 +2687,7 @@ index b4011e2..d68ff40 100644
  	bool bShouldDrawToolViewModels = ToolsEnabled();
  
  	CMatRenderContextPtr pRenderContext( materials );
-@@ -1069,10 +1094,13 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
+@@ -1069,10 +1095,13 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
  	pRenderContext->PushMatrix();
  
  	CViewSetup viewModelSetup( viewRender );
@@ -1717,7 +2705,7 @@ index b4011e2..d68ff40 100644
  
  	ITexture *pRTColor = NULL;
  	ITexture *pRTDepth = NULL;
-@@ -1096,7 +1124,7 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
+@@ -1096,7 +1125,7 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
  	if( !bUseDepthHack )
  		pRenderContext->ClearBuffers( false, true, false );
  #else
@@ -1726,17 +2714,20 @@ index b4011e2..d68ff40 100644
  #endif
  
  	// FIXME: Add code to read the current depth range
-@@ -1154,6 +1182,21 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
+@@ -1154,6 +1183,24 @@ void CViewRender::DrawViewModels( const CViewSetup &viewRender, bool drawViewmod
  	if( bUseDepthHack )
  		pRenderContext->DepthRange( depthmin, depthmax );
  
 +#ifdef HL2MP
 +	if ( UseVR() && g_pSourceVR == &g_Hl2CoopVR && !HL2VRScope_IsRendering() )
 +	{
++		C_BasePlayer *pLocalPlayer = C_BasePlayer::GetLocalPlayer();
++		bool bInCutsceneCamera = ( g_pIntroData != NULL )
++			|| ( pLocalPlayer != NULL && render->GetViewEntity() > 0 && render->GetViewEntity() != pLocalPlayer->entindex() );
 +		bool bMenuOverlay = g_Hl2CoopVRInput.IsMenuPointerActive()
 +			|| ( enginevgui && enginevgui->IsGameUIVisible() )
 +			|| ( g_pMatSystemSurface && g_pMatSystemSurface->IsCursorVisible() );
-+		if ( !bMenuOverlay )
++		if ( !bMenuOverlay && !bInCutsceneCamera )
 +		{
 +			RenderVRHandsAndLaser( viewModelSetup, g_ClientVirtualReality.GetWorldFromMidEye(),
 +				false, vec3_origin );
@@ -1748,7 +2739,7 @@ index b4011e2..d68ff40 100644
  	render->PopView( GetFrustum() );
  
  	// Restore the matrices
-@@ -1939,8 +1982,16 @@ void CViewRender::SetupMain3DView( const CViewSetup &viewRender, int &nClearFlag
+@@ -1939,8 +1986,16 @@ void CViewRender::SetupMain3DView( const CViewSetup &viewRender, int &nClearFlag
  	}
  
  	// If we are using HDR, we render to the HDR full frame buffer texture
@@ -1767,19 +2758,24 @@ index b4011e2..d68ff40 100644
  	{
  		render->Push3DView( viewRender, nClearFlags, GetFullFrameFrameBufferTexture( 0 ), GetFrustum() );
  	}
-@@ -2087,11 +2138,24 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2087,11 +2142,29 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  		render->SceneBegin();
  
  		pRenderContext.GetFrom( materials );
 -		pRenderContext->TurnOnToneMapping();
 +#ifdef HL2MP
 +		if ( viewRender.m_eStereoEye != STEREO_EYE_MONO || HL2VRScope_IsRendering() )
++		{
++			extern ConVar hl2vr_brightness;
++			float flVRBright = clamp( hl2vr_brightness.GetFloat(), 0.5f, 2.5f );
++			pRenderContext->SetToneMappingScaleLinear( Vector( flVRBright, flVRBright, flVRBright ) );
++		}
 +#else
 +		if ( viewRender.m_eStereoEye != STEREO_EYE_MONO )
-+#endif
 +		{
 +			pRenderContext->SetToneMappingScaleLinear( Vector( 1.0f, 1.0f, 1.0f ) );
 +		}
++#endif
 +		else
 +		{
 +			pRenderContext->TurnOnToneMapping();
@@ -1793,7 +2789,7 @@ index b4011e2..d68ff40 100644
  			 	  
  		bool bDrew3dSkybox = false;
  		SkyboxVisibility_t nSkyboxVisible = SKYBOX_NOT_VISIBLE;
-@@ -2123,6 +2187,8 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2123,6 +2196,8 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  			ViewDrawScene_Intro( viewRender, nClearFlags, *g_pIntroData );
  		}
  
@@ -1802,7 +2798,7 @@ index b4011e2..d68ff40 100644
  		// We can still use the 'current view' stuff set up in ViewDrawScene
  		s_bCanAccessCurrentView = true;
  
-@@ -2140,7 +2206,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2140,7 +2215,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  		RenderPlayerSprites();
  
  		// Image-space motion blur
@@ -1811,7 +2807,7 @@ index b4011e2..d68ff40 100644
  		{
  			static ConVarRef mat_motion_blur_enabled( "mat_motion_blur_enabled" );
  			if ( ( mat_motion_blur_enabled.GetInt() ) && ( g_pMaterialSystemHardwareConfig->GetDXSupportLevel() >= 90 ) )
-@@ -2158,6 +2224,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2158,6 +2233,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  
  		// Now actually draw the viewmodel
  		DrawViewModels( viewRender, whatToDraw & RENDERVIEW_DRAWVIEWMODEL );
@@ -1819,7 +2815,7 @@ index b4011e2..d68ff40 100644
  
  		DrawUnderwaterOverlay();
  
-@@ -2179,7 +2246,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2179,7 +2255,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  		// Prevent sound stutter if going slow
  		engine->Sound_ExtraUpdate();	
  	
@@ -1828,7 +2824,7 @@ index b4011e2..d68ff40 100644
  		{
  			pRenderContext.GetFrom( materials );
  			{
-@@ -2215,6 +2282,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2215,6 +2291,7 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  			pRenderContext.SafeRelease();
  		}
  
@@ -1836,7 +2832,7 @@ index b4011e2..d68ff40 100644
  		CleanupMain3DView( viewRender );
  
  		if ( m_rbTakeFreezeFrame[viewRender.m_eStereoEye ] )
-@@ -2243,6 +2311,16 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+@@ -2243,6 +2320,16 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
  		pRenderContext->SetRenderTarget( saveRenderTarget );
  		pRenderContext.SafeRelease();
  
@@ -1853,9 +2849,55 @@ index b4011e2..d68ff40 100644
  		// Draw the overlay
  		if ( m_bDrawOverlay )
  		{	   
-@@ -2433,6 +2511,20 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
- 				// TODO - a bit of a shonky test - basically trying to catch the main menu, the briefing screen, the loadout screen, etc.
+@@ -2397,12 +2484,31 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+ 		// The crosshair, etc. needs to get at the current setup stuff
+ 		AllowCurrentViewAccess( true );
+ 
+-		// Draw the in-game stuff based on the actual viewport being used
+-		render->VGui_Paint( PAINT_INGAMEPANELS );
++		// Draw the in-game HUD panels (skip them ONLY while VR Esc/GameUI menu is actually open;
++		// note that bPaintMainMenu is always true in VR HUD mode, so check IsGameUIVisible()!)
++		bool bDrawInGameHud = true;
++#ifdef HL2MP
++		if ( UseVR() && g_pSourceVR == &g_Hl2CoopVR && enginevgui && enginevgui->IsGameUIVisible() )
++		{
++			bDrawInGameHud = false;
++		}
++#endif
++		if ( bDrawInGameHud )
++		{
++			render->VGui_Paint( PAINT_INGAMEPANELS );
++		}
+ 
+ 		// maybe paint the main menu and cursor too if we're in stereo hud mode
+ 		if( bPaintMainMenu )
++		{
++#ifdef HL2MP
++			if ( UseVR() && g_pSourceVR == &g_Hl2CoopVR )
++			{
++				HL2VRMenu_PaintStyledEscBackdrop( viewWidth, viewHeight, engine && engine->IsInGame() );
++			}
++#endif
+ 			render->VGui_Paint( PAINT_UIPANELS | PAINT_CURSOR );
++		}
+ 
+ 		AllowCurrentViewAccess( false );
+ 
+@@ -2430,9 +2536,31 @@ void CViewRender::RenderView( const CViewSetup &viewRender, int nClearFlags, int
+ 				int ClearFlags = 0;
+ 				SetupMain3DView( viewRender, ClearFlags );
+ 
+-				// TODO - a bit of a shonky test - basically trying to catch the main menu, the briefing screen, the loadout screen, etc.
++				// In VR, keep the bare Esc menu translucent over the live 3D world,
++				// but switch to opaque vgui/inworldui_opaque whenever the VR Settings /
++				// Model / Binds frame is open so VGUI fonts never lose alpha in _rt_gui.
  				bool bTranslucent = !g_pMatSystemSurface->IsCursorVisible();
++#ifdef HL2MP
++				if ( g_pSourceVR == &g_Hl2CoopVR && engine && engine->IsInGame() && !HL2VRMenu_IsVisible() )
++				{
++					bTranslucent = true;
++				}
++#endif
  				g_ClientVirtualReality.RenderHUDQuad( g_pClientMode->ShouldBlackoutAroundHUD(), bTranslucent );
 +#ifdef HL2MP
 +				if ( g_pSourceVR == &g_Hl2CoopVR )
@@ -1874,7 +2916,43 @@ index b4011e2..d68ff40 100644
  				CleanupMain3DView( viewRender );
  			}
  		}
-@@ -4997,6 +5089,14 @@ void CSkyboxView::Draw()
+@@ -3003,11 +3131,31 @@ void CViewRender::ViewDrawScene_Intro( const CViewSetup &viewRender, int nClearF
+ 	if( introData.m_bDrawPrimary  )
+ 	{
+ 		CViewSetup playerView( viewRender );
+-		playerView.origin = introData.m_vecCameraView;
+-		playerView.angles = introData.m_vecCameraViewAngles;
+-		if ( introData.m_playerViewFOV )
++		if ( UseVR() && g_pSourceVR && viewRender.m_eStereoEye != STEREO_EYE_MONO )
++		{
++			// True 3D stereo + HMD head-tracking for the script_intro primary background scene
++			ISourceVirtualReality::VREye eEye = ( viewRender.m_eStereoEye == STEREO_EYE_LEFT )
++				? ISourceVirtualReality::VREye_Left
++				: ISourceVirtualReality::VREye_Right;
++			VMatrix worldFromCam;
++			worldFromCam.SetupMatrixOrgAngles(
++				introData.m_vecCameraView,
++				QAngle( clamp( AngleNormalize( introData.m_vecCameraViewAngles.x ), -85.0f, 85.0f ),
++					AngleNormalize( introData.m_vecCameraViewAngles.y ), 0.0f ) );
++			VMatrix worldFromMidEye = worldFromCam * g_ClientVirtualReality.GetTorsoFromMideye();
++			VMatrix worldFromEye = worldFromMidEye * g_pSourceVR->GetMidEyeFromEye( eEye );
++			playerView.origin = worldFromEye.GetTranslation();
++			VectorAngles( worldFromEye.GetForward(), worldFromEye.GetUp(), playerView.angles );
++			// Preserve viewRender's OpenVR off-center stereo projection (do not override with 2D FOV)
++		}
++		else
+ 		{
+-			playerView.fov = ScaleFOVByWidthRatio( introData.m_playerViewFOV, engine->GetScreenAspectRatio() / ( 4.0f / 3.0f ) );
++			playerView.origin = introData.m_vecCameraView;
++			playerView.angles = introData.m_vecCameraViewAngles;
++			if ( introData.m_playerViewFOV )
++			{
++				playerView.fov = ScaleFOVByWidthRatio( introData.m_playerViewFOV, engine->GetScreenAspectRatio() / ( 4.0f / 3.0f ) );
++			}
+ 		}
+ 
+ 		g_pClientShadowMgr->PreRender();
+@@ -4997,6 +5145,14 @@ void CSkyboxView::Draw()
  
  	ITexture *pRTColor = NULL;
  	ITexture *pRTDepth = NULL;
@@ -1920,21 +2998,32 @@ index ca25ae8..5524d91 100644
  		// If the closest point is not right next to me, then 
  		// the player is somewhere ahead of me on the route.
 diff --git a/src/game/server/ai_scriptconditions.cpp b/src/game/server/ai_scriptconditions.cpp
-index a416eb4..656a041 100644
+index a416eb4..73a2ed5 100644
 --- a/src/game/server/ai_scriptconditions.cpp
 +++ b/src/game/server/ai_scriptconditions.cpp
-@@ -176,12 +176,55 @@ void CAI_ScriptConditions::OnRestore( void )
+@@ -12,6 +12,10 @@
+ 
+ #include "ai_basenpc.h"
+ #include "ai_scriptconditions.h"
++#ifdef HL2MP
++#include "ai_senses.h"
++#include "hl2mp/hl2mp_player.h"
++#endif
+ #include "saverestore_utlvector.h"
+ 
+ // memdbgon must be the last include file in a .cpp file!!!
+@@ -176,12 +180,55 @@ void CAI_ScriptConditions::OnRestore( void )
  
  //-----------------------------------------------------------------------------
  
-+CBasePlayer *CAI_ScriptConditions::GetPlayer()
++CBasePlayer *CAI_ScriptConditions::GetPlayer( CBaseEntity *pActor )
 +{
 +	if ( gpGlobals && gpGlobals->maxClients == 1 )
 +		return UTIL_GetLocalPlayer();
 +
 +	CBaseEntity *pRef = m_hTarget.Get();
 +	if ( !pRef )
-+		pRef = this;
++		pRef = pActor ? pActor : this;
 +
 +	CBasePlayer *pBest = NULL;
 +	float flBestDistSq = FLT_MAX;
@@ -1979,7 +3068,7 @@ index a416eb4..656a041 100644
  
  	// !!!LATER - fix this code, we shouldn't need the table anymore
  	// now that we've placed the NPC state defs in a logical order (sjb)
-@@ -233,7 +276,11 @@ bool CAI_ScriptConditions::EvalActorSeePlayer( const EvalArgs_t &args )
+@@ -233,7 +280,11 @@ bool CAI_ScriptConditions::EvalActorSeePlayer( const EvalArgs_t &args )
  	if ( !args.pActor )
  		return true;
  
@@ -1992,7 +3081,7 @@ index a416eb4..656a041 100644
  	return ( (int)m_fActorSeePlayer == (int)fCanSeePlayer );
  }
  
-@@ -253,6 +300,8 @@ bool CAI_ScriptConditions::EvalActorSeeTarget( const EvalArgs_t &args )
+@@ -253,6 +304,8 @@ bool CAI_ScriptConditions::EvalActorSeeTarget( const EvalArgs_t &args )
  			return true;
  
  		CAI_BaseNPC *pNPCActor = args.pActor->MyNPCPointer();
@@ -2001,7 +3090,7 @@ index a416eb4..656a041 100644
  
  #ifdef HL2_EPISODIC
  		// This is the code we want to have written for HL2, but HL2 shipped without the QuerySeeEntity() call. This #ifdef really wants to be
-@@ -474,7 +523,8 @@ void CAI_ScriptConditions::EvaluationThink()
+@@ -474,7 +527,8 @@ void CAI_ScriptConditions::EvaluationThink()
  	int iActorsDone = 0;
  
  #ifdef HL2_DLL
@@ -2011,7 +3100,73 @@ index a416eb4..656a041 100644
  	{
  		ScrCondDbgMsg( ("%s WARNING: Player is NOTARGET. This will affect all LOS conditiosn involving the player!\n", GetDebugName()) );
  	}
-@@ -682,7 +732,7 @@ bool CAI_ScriptConditions::IsInFOV( CBaseEntity *pViewer, CBaseEntity *pViewed,
+@@ -527,29 +581,47 @@ void CAI_ScriptConditions::EvaluationThink()
+ 			continue;
+ 		}
+ 
+-		bool      result = true;
+-		const int nEvaluators = sizeof( gm_Evaluators ) / sizeof( gm_Evaluators[0] );
+-
+-		EvalArgs_t args =
+-		{
+-			pActor,
+-			GetPlayer(),
+-			m_hTarget.Get()
+-		};
+-
+-		for ( int i = 0; i < nEvaluators; ++i )
++		const int nEvaluators = ARRAYSIZE( gm_Evaluators );
++		bool result = false;
++		bool checkAllPlayers = false;
++#ifdef HL2MP
++		// A nearer teammate looking away must not stall a positive gaze cue.
++		checkAllPlayers = gpGlobals->maxClients > 1 &&
++			( ( pActor && m_flPlayerActorFOV > 0 && m_flPlayerActorFOV < 360 ) ||
++			  ( m_hTarget.Get() && m_flPlayerTargetFOV > 0 && m_flPlayerTargetFOV < 360 ) );
++#endif
++		const int candidates = checkAllPlayers ? gpGlobals->maxClients : 1;
++		for ( int slot = 1; slot <= candidates && !result; ++slot )
+ 		{
+-			if ( !(this->*gm_Evaluators[i].pfnEvaluator)( args ) )
++			CBasePlayer *player = checkAllPlayers ? UTIL_PlayerByIndex( slot ) : GetPlayer( pActor );
++			if ( checkAllPlayers && ( !player || !player->IsAlive() || player->IsObserver() ) )
++				continue;
++
++			EvalArgs_t args = { pActor, player, m_hTarget.Get() };
++#ifdef HL2MP
++			// COND_SEE_PLAYER alone may refer to a different teammate.
++			if ( checkAllPlayers && pActor && m_fActorSeePlayer == TRS_TRUE )
+ 			{
+-				pConditionElement->GetTimer()->Reset();
+-				result = false;
+-
+-				ScrCondDbgMsg( ( "%s failed on: %s\n", GetDebugName(), gm_Evaluators[ i ].pszName ) );
+-
+-				break;
++				CAI_BaseNPC *npc = pActor->MyNPCPointer();
++				if ( !npc || !npc->GetSenses()->DidSeeEntity( player ) )
++					continue;
++			}
++#endif
++			result = true;
++			for ( int j = 0; j < nEvaluators; ++j )
++			{
++				if ( !(this->*gm_Evaluators[j].pfnEvaluator)( args ) )
++				{
++					result = false;
++					ScrCondDbgMsg( ( "%s failed on: %s\n", GetDebugName(), gm_Evaluators[j].pszName ) );
++					break;
++				}
+ 			}
+ 		}
+ 
++		if ( !result )
++			pConditionElement->GetTimer()->Reset();
++
+ 		if ( result )
+ 		{
+ 			ScrCondDbgMsg( ( "%s waiting... %f\n", GetDebugName(), pConditionElement->GetTimer()->GetRemaining() ) );
+@@ -682,7 +754,7 @@ bool CAI_ScriptConditions::IsInFOV( CBaseEntity *pViewer, CBaseEntity *pViewed,
  {
  	CBaseCombatCharacter *pCombatantViewer = (pViewer) ? pViewer->MyCombatCharacterPointer() : NULL;
  
@@ -2020,7 +3175,49 @@ index a416eb4..656a041 100644
  	{
  		Vector vLookDir;
  		Vector vActorDir;
-@@ -735,6 +785,9 @@ bool CAI_ScriptConditions::IsInFOV( CBaseEntity *pViewer, CBaseEntity *pViewed,
+@@ -692,23 +764,29 @@ bool CAI_ScriptConditions::IsInFOV( CBaseEntity *pViewer, CBaseEntity *pViewed,
+ 		flFovDotResult = cos( DEG2RAD( fov / 2 ) );
+ 		float fDotPr = 1;
+ 
+-		if( bTrueCone )
++		// VR user commands carry hand aim. Story conditions test the headset instead.
++		Vector eye = pViewer->EyePosition();
++#ifdef HL2MP
++		CHL2MP_Player *player = ToHL2MPPlayer( pViewer );
++		if ( player && player->IsVRMode() )
+ 		{
+-			// 3D Check
+-			vLookDir = pCombatantViewer->EyeDirection3D( );
+-			vActorDir = pViewed->EyePosition() - pViewer->EyePosition();
+-			vActorDir.NormalizeInPlace();
+-			fDotPr = vLookDir.Dot(vActorDir);
++			eye = player->GetAbsOrigin() + player->GetVRHeadOffset();
++			AngleVectors( player->GetVRHeadAngles(), &vLookDir );
+ 		}
+ 		else
++#endif
++		{
++			vLookDir = bTrueCone ? pCombatantViewer->EyeDirection3D() : pCombatantViewer->EyeDirection2D();
++		}
++		vActorDir = pViewed->EyePosition() - eye;
++		if ( !bTrueCone )
+ 		{
+-			// 2D Check
+-			vLookDir = pCombatantViewer->EyeDirection2D( );
+-			vActorDir = pViewed->EyePosition() - pViewer->EyePosition();
+-			vActorDir.z = 0.0;
+-			vActorDir.AsVector2D().NormalizeInPlace();
+-			fDotPr = vLookDir.AsVector2D().Dot(vActorDir.AsVector2D());
++			vActorDir.z = 0;
++			vLookDir.z = 0;
++			vLookDir.NormalizeInPlace();
+ 		}
++		vActorDir.NormalizeInPlace();
++		fDotPr = vLookDir.Dot( vActorDir );
+ 
+ 		if ( fDotPr < flFovDotResult )
+ 		{
+@@ -735,6 +813,9 @@ bool CAI_ScriptConditions::IsInFOV( CBaseEntity *pViewer, CBaseEntity *pViewed,
  
  bool CAI_ScriptConditions::PlayerHasLineOfSight( CBaseEntity *pViewer, CBaseEntity *pViewed, bool fNot )
  {
@@ -2031,7 +3228,7 @@ index a416eb4..656a041 100644
  
  	if( pCombatantViewer )
 diff --git a/src/game/server/ai_scriptconditions.h b/src/game/server/ai_scriptconditions.h
-index c1860c8..d9f7635 100644
+index c1860c8..0f80b8b 100644
 --- a/src/game/server/ai_scriptconditions.h
 +++ b/src/game/server/ai_scriptconditions.h
 @@ -38,6 +38,9 @@ public:
@@ -2049,10 +3246,48 @@ index c1860c8..d9f7635 100644
  	CBaseEntity *GetActor()		{ return m_hActor.Get();			}
  #endif
 -	CBasePlayer *GetPlayer()	{ return UTIL_GetLocalPlayer();	}
-+	CBasePlayer *GetPlayer();
++	CBasePlayer *GetPlayer( CBaseEntity *pActor );
  
  	//---------------------------------
  
+diff --git a/src/game/server/gameinterface.cpp b/src/game/server/gameinterface.cpp
+index eb99cdf..755e686 100644
+--- a/src/game/server/gameinterface.cpp
++++ b/src/game/server/gameinterface.cpp
+@@ -859,6 +859,13 @@ bool CServerGameDLL::GameInit( void )
+ 	engine->ServerExecute( );
+ 	CBaseEntity::sm_bAccurateTriggerBboxChecks = true;
+ 
++	// HL2 Co-op VR: raise string command quota so 60Hz hl2vr_pose updates never trigger TooManyCommands kick
++	static ConVarRef s_cmdQuota( "sv_quota_stringcmdspersecond" );
++	if ( s_cmdQuota.IsValid() && s_cmdQuota.GetInt() > 0 && s_cmdQuota.GetInt() < 256 )
++	{
++		s_cmdQuota.SetValue( 256 );
++	}
++
+ 	IGameEvent *event = gameeventmanager->CreateEvent( "game_init" );
+ 	if ( event )
+ 	{
+diff --git a/src/game/server/genericmonster.cpp b/src/game/server/genericmonster.cpp
+index ed1be81..4b570c0 100644
+--- a/src/game/server/genericmonster.cpp
++++ b/src/game/server/genericmonster.cpp
+@@ -162,6 +162,7 @@ void CGenericNPC::Spawn()
+ 	CapabilitiesAdd( bits_CAP_MOVE_GROUND | bits_CAP_OPEN_DOORS );
+ 
+ 	NPCInit();
++#ifndef HL2MP
+ 	if ( !HasSpawnFlags(SF_GENERICNPC_NOTSOLID) )
+ 	{
+ 		trace_t tr;
+@@ -172,6 +173,7 @@ void CGenericNPC::Spawn()
+ 			m_spawnflags |= SF_GENERICNPC_NOTSOLID;
+ 		}
+ 	}
++#endif
+ 
+ 	if ( HasSpawnFlags(SF_GENERICNPC_NOTSOLID) )
+ 	{
 diff --git a/src/game/server/hl2/ai_behavior_actbusy.cpp b/src/game/server/hl2/ai_behavior_actbusy.cpp
 index ff56bc5..f4dd913 100644
 --- a/src/game/server/hl2/ai_behavior_actbusy.cpp
@@ -2083,6 +3318,89 @@ index a990d12..8085b2d 100644
  
  		Vector vecNearestPoint = PointOnLineNearestPoint( vecTracerSrc, tr.endpos, vecPlayer );
  
+diff --git a/src/game/server/hl2/item_suit.cpp b/src/game/server/hl2/item_suit.cpp
+index 5441234..21f80e7 100644
+--- a/src/game/server/hl2/item_suit.cpp
++++ b/src/game/server/hl2/item_suit.cpp
+@@ -29,6 +29,28 @@ public:
+ 
+ 	void Spawn( void )
+ 	{ 
++		// On HL2 campaign maps loaded directly via `map <chapter>` (d1_canals_*, d2_coast_*, etc.),
++		// Valve's global_newgame_template_base_items spawns a spare dev item_suit right at start.
++		// The only story HEV suit pickup is on d1_trainstation_05; remove dev duplicates elsewhere.
++		const char *pszMap = STRING( gpGlobals->mapname );
++		const char *pszName = STRING( GetEntityName() );
++		if ( pszMap && Q_stricmp( pszMap, "d1_trainstation_05" ) != 0 )
++		{
++			const bool bIsDevNewgameSuit = ( pszName && Q_stristr( pszName, "global_newgame" ) != NULL );
++			const bool bLaterHL2Chapter = ( !Q_strnicmp( pszMap, "d1_canals_", 10 ) ||
++				!Q_strnicmp( pszMap, "d1_eli_", 7 ) ||
++				!Q_strnicmp( pszMap, "d1_town_", 8 ) ||
++				!Q_strnicmp( pszMap, "d2_", 3 ) ||
++				!Q_strnicmp( pszMap, "d3_", 3 ) ||
++				!Q_strnicmp( pszMap, "ep1_", 4 ) ||
++				!Q_strnicmp( pszMap, "ep2_", 4 ) );
++			if ( bIsDevNewgameSuit || bLaterHL2Chapter )
++			{
++				UTIL_Remove( this );
++				return;
++			}
++		}
++
+ 		Precache( );
+ 		SetModel( "models/items/hevsuit.mdl" );
+ 		BaseClass::Spawn( );
+diff --git a/src/game/server/hl2/npc_metropolice.cpp b/src/game/server/hl2/npc_metropolice.cpp
+index ea8b206..b654274 100644
+--- a/src/game/server/hl2/npc_metropolice.cpp
++++ b/src/game/server/hl2/npc_metropolice.cpp
+@@ -12,7 +12,12 @@
+ #include "ai_tacticalservices.h"
+ #include "npc_manhack.h"
+ #include "npc_metropolice.h"
++#ifdef HL2MP
++extern bool HL2MPBatonActive( CBaseCombatWeapon *weapon );
++extern void HL2MPSetBatonActive( CBaseCombatWeapon *weapon, bool active );
++#else
+ #include "weapon_stunstick.h"
++#endif
+ #include "basegrenade_shared.h"
+ #include "ai_route.h"
+ #include "hl2_player.h"
+@@ -2883,7 +2888,9 @@ void CNPC_MetroPolice::OnAnimEventShove( void )
+ //-----------------------------------------------------------------------------
+ void CNPC_MetroPolice::OnAnimEventBatonOn( void )
+ {
+-#ifndef HL2MP
++#ifdef HL2MP
++	HL2MPSetBatonActive( GetActiveWeapon(), true );
++#else
+ 
+ 	CWeaponStunStick *pStick = dynamic_cast<CWeaponStunStick *>(GetActiveWeapon());
+ 
+@@ -2900,7 +2907,9 @@ void CNPC_MetroPolice::OnAnimEventBatonOn( void )
+ //-----------------------------------------------------------------------------
+ void CNPC_MetroPolice::OnAnimEventBatonOff( void )
+ {
+-#ifndef HL2MP
++#ifdef HL2MP
++	HL2MPSetBatonActive( GetActiveWeapon(), false );
++#else
+ 
+ 	CWeaponStunStick *pStick = dynamic_cast<CWeaponStunStick *>(GetActiveWeapon());
+ 	
+@@ -5051,7 +5060,9 @@ bool CNPC_MetroPolice::HasBaton( void )
+ //-----------------------------------------------------------------------------
+ bool CNPC_MetroPolice::BatonActive( void )
+ {
+-#ifndef HL2MP
++#ifdef HL2MP
++	return HL2MPBatonActive( GetActiveWeapon() );
++#else
+ 
+ 	CWeaponStunStick *pStick = dynamic_cast<CWeaponStunStick *>(GetActiveWeapon());
+ 
 diff --git a/src/game/server/hl2/proto_sniper.cpp b/src/game/server/hl2/proto_sniper.cpp
 index fe9844e..8a17086 100644
 --- a/src/game/server/hl2/proto_sniper.cpp
@@ -2110,8 +3428,241 @@ index fe9844e..8a17086 100644
  
  	// Not very robust, but doesn't need to be. Randomly select a nearby object in the list that isn't an NPC.
  	if( iNumEntities > 0 )
+diff --git a/src/game/server/hl2/vehicle_airboat.cpp b/src/game/server/hl2/vehicle_airboat.cpp
+index f29931c..211dae6 100644
+--- a/src/game/server/hl2/vehicle_airboat.cpp
++++ b/src/game/server/hl2/vehicle_airboat.cpp
+@@ -19,7 +19,11 @@
+ #include "physics_saverestore.h"
+ #include "movevars_shared.h"
+ #include "npc_attackchopper.h"
++#ifdef HL2MP
++#include "hl2mp/weapon_rpg.h"
++#else
+ #include "weapon_rpg.h"
++#endif
+ #include "vphysics/constraints.h"
+ #include "world.h"
+ #include "rumble_shared.h"
+@@ -579,7 +583,7 @@ void CPropAirboat::UpdateWeaponSound()
+ //-----------------------------------------------------------------------------
+ void CPropAirboat::InputExitVehicle( inputdata_t &inputdata )
+ {
+-	m_bForcedExit = true;
++	m_bForcedExit = ( m_hPlayer.Get() != NULL );
+ }
+ 
+ 
+@@ -708,7 +712,11 @@ void CPropAirboat::ExitVehicle( int nRole )
+ {
+ 	CBaseEntity *pDriver = GetDriver();
+ 
+-	//EnablePlayerBlocker( true );
++	// Forced exits can bypass PreExitVehicle.
++	ClearForcedExit();
++	if ( HeadlightIsOn() )
++		HeadlightTurnOff();
++	m_nGunState = GUN_STATE_IDLE;
+ 
+ 	BaseClass::ExitVehicle( nRole );
+ 
+@@ -1139,7 +1147,7 @@ void CPropAirboat::Think(void)
+ 	if ( IsSequenceFinished() && ( m_bEnterAnimOn ||  m_bExitAnimOn ) )
+ 	{
+ 		// The first few time we get into the jeep, print the jeep help
+-		if ( m_iNumberOfEntries < hud_airboathint_numentries.GetInt() && !m_bExitAnimOn )
++		if ( m_hPlayer && m_iNumberOfEntries < hud_airboathint_numentries.GetInt() && !m_bExitAnimOn )
+ 		{
+ 			UTIL_HudHintText( m_hPlayer, "#Valve_Hint_BoatKeys" );
+ 			m_iNumberOfEntries++;
+@@ -1169,7 +1177,8 @@ void CPropAirboat::Think(void)
+ 	if ( ShouldForceExit() )
+ 	{
+ 		ClearForcedExit();
+-		m_hPlayer->LeaveVehicle();
++		if ( m_hPlayer )
++			m_hPlayer->LeaveVehicle();
+ 	}
+ 
+ 	if ( HasGun() && ( m_nGunState == GUN_STATE_IDLE ) )
+@@ -1549,9 +1558,20 @@ const char *CPropAirboat::GetTracerType( void )
+ //-----------------------------------------------------------------------------
+ void CPropAirboat::DoMuzzleFlash( void )
+ {
++	CDisablePredictionFiltering disablePred;
++
++	Vector vecGunPos = GetAbsOrigin();
++	Vector vecGunFwd = Vector( 1, 0, 0 );
++	if ( m_nGunBarrelAttachment > 0 )
++	{
++		GetAttachment( m_nGunBarrelAttachment, vecGunPos, &vecGunFwd );
++	}
++
+ 	CEffectData data;
+ 	data.m_nEntIndex = entindex();
+ 	data.m_nAttachmentIndex = m_nGunBarrelAttachment;
++	data.m_vOrigin = vecGunPos;
++	data.m_vNormal = vecGunFwd;
+ 	data.m_flScale = 1.0f;
+ 	DispatchEffect( "AirboatMuzzleFlash", data );
+ 
+@@ -1568,6 +1588,10 @@ ConVar hap_airboat_gun_mag("hap_airboat_gun_mag", "3", 0);
+ 
+ void CPropAirboat::FireGun( )
+ {
++	// Airboat gun firing runs server-only inside ItemPostFrame; disable MP prediction filtering
++	// so the local driver receives AirboatMuzzleFlash, AirboatGunTracer, and impact effects.
++	CDisablePredictionFiltering disablePred;
++
+ 	// Get the gun position.
+ 	Vector	vecGunPosition;
+ 	Vector vecForward;
+@@ -1599,6 +1623,8 @@ void CPropAirboat::FireGun( )
+ 	
+ 	CAmmoDef *pAmmoDef = GetAmmoDef();
+ 	int ammoType = pAmmoDef->Index( "AirboatGun" );
++	if ( ammoType < 0 )
++		return;
+ 
+ #if defined( WIN32 ) && !defined( _X360 ) 
+ 	// NVNT punch the players haptics by the magnitude cvar each round fired
+@@ -1610,6 +1636,8 @@ void CPropAirboat::FireGun( )
+ 	info.m_vecDirShooting = vecRay;
+ 	info.m_flDistance = 4096;
+ 	info.m_iAmmoType = ammoType;
++	info.m_iTracerFreq = 1;
++	info.m_pAttacker = m_hPlayer;
+ 	info.m_nFlags = FIRE_BULLETS_TEMPORARY_DANGER_SOUND;
+ 
+ 	if ( gpGlobals->curtime >= m_flNextHeavyShotTime )
+@@ -1626,6 +1654,17 @@ void CPropAirboat::FireGun( )
+ 
+ 	FireBullets( info );
+ 
++	// Explicitly dispatch visible plasma tracer in HL2MP so firing particles are always seen from the driver seat
++	{
++		trace_t trVis;
++		UTIL_TraceLine( vecGunPosition, vecGunPosition + vecRay * 4096.0f, MASK_SHOT, this, COLLISION_GROUP_NONE, &trVis );
++		CEffectData tracerData;
++		tracerData.m_vStart = vecGunPosition;
++		tracerData.m_vOrigin = trVis.endpos;
++		tracerData.m_flScale = 8000.0f;
++		DispatchEffect( "AirboatGunHeavyTracer", tracerData );
++	}
++
+ 	CBaseEntity *pDriver = GetDriver();
+ 	CBasePlayer *pPlayerDriver;
+ 	if( pDriver && pDriver->IsPlayer() )
+@@ -1679,7 +1718,7 @@ void CPropAirboat::FireGun( )
+ 	CAPCMissile *pEnt = FindAPCMissileInCone( vecEyePosition, vecEyeDirection, 2.5f );
+ 	if ( pEnt && (pEnt->GetHealth() > 0) )
+ 	{
+-		CTakeDamageInfo info( this, this, 1, DMG_AIRBOAT );
++		CTakeDamageInfo info( this, m_hPlayer, 1, DMG_AIRBOAT );
+ 		CalculateBulletDamageForce( &info, ammoType, vecRay, pEnt->WorldSpaceCenter() );
+ 		pEnt->TakeDamage( info );
+ 
+@@ -1785,7 +1824,7 @@ void CPropAirboat::DriveVehicle( float flFrameTime, CUserCmd *ucmd, int iButtons
+ 	}
+ 
+ 	// Fire gun.
+-	if ( HasGun() )
++	if ( HasGun() && m_hPlayer && !m_bEnterAnimOn && !m_bExitAnimOn )
+ 	{
+ 		UpdateGunState( ucmd );
+ 	}
+diff --git a/src/game/server/hl2/vehicle_jeep.cpp b/src/game/server/hl2/vehicle_jeep.cpp
+index 80eb136..5b1dae7 100644
+--- a/src/game/server/hl2/vehicle_jeep.cpp
++++ b/src/game/server/hl2/vehicle_jeep.cpp
+@@ -677,7 +677,7 @@ void CPropJeep::Think( void )
+ {
+ 	BaseClass::Think();
+ 
+-	CBasePlayer	*pPlayer = UTIL_GetLocalPlayer();
++	CBasePlayer *pPlayer = m_hPlayer.Get();
+ 
+ 	if ( m_bEngineLocked )
+ 	{
+@@ -891,6 +891,8 @@ ConVar hap_jeep_cannon_mag("hap_jeep_cannon_mag", "10", 0);
+ //-----------------------------------------------------------------------------
+ void CPropJeep::FireCannon( void )
+ {
++	CDisablePredictionFiltering disablePred;
++
+ 	//Don't fire again if it's been too soon
+ 	if ( m_flCannonTime > gpGlobals->curtime )
+ 		return;
+@@ -1002,7 +1004,7 @@ void CPropJeep::FireChargedCannon( void )
+ 	else if ( pHit != NULL )
+ 	{
+ 		CTakeDamageInfo dmgInfo( this, GetDriver(), flDamage, DMG_SHOCK );
+-		CalculateBulletDamageForce( &dmgInfo, GetAmmoDef()->Index("GaussEnergy"), aimDir, tr.endpos, 1.0f + flChargeAmount * 4.0f );
++		CalculateBulletDamageForce( &dmgInfo, m_nAmmoType, aimDir, tr.endpos, 1.0f + flChargeAmount * 4.0f );
+ 
+ 		//Do direct damage to anything in our path
+ 		pHit->DispatchTraceAttack( dmgInfo, aimDir, &tr );
+@@ -1338,7 +1340,7 @@ void CPropJeep::DriveVehicle( float flFrameTime, CUserCmd *ucmd, int iButtonsDow
+ 	}*/
+ 		
+ 	// Only handle the cannon if the vehicle has one
+-	if ( m_bHasGun )
++	if ( m_bHasGun && m_nAmmoType >= 0 && !m_bEnterAnimOn && !m_bExitAnimOn )
+ 	{
+ 		// If we're holding down an attack button, update our state
+ 		if ( IsOverturned() == false )
+@@ -1472,11 +1474,12 @@ void CPropJeep::EnterVehicle( CBaseCombatCharacter *pPassenger )
+ void CPropJeep::ExitVehicle( int nRole )
+ {
+ 	HeadlightTurnOff();
++	if ( m_hPlayer )
++		m_hPlayer->m_Local.m_iHideHUD &= ~HIDEHUD_VEHICLE_CROSSHAIR;
++	StopChargeSound();
+ 
+ 	BaseClass::ExitVehicle( nRole );
+ 
+-	//If the player has exited, stop charging
+-	StopChargeSound();
+ 	m_bCannonCharging = false;
+ 
+ 	// Remember when we last saw the player
+diff --git a/src/game/server/hl2/vehicle_jeep.h b/src/game/server/hl2/vehicle_jeep.h
+index ba08c2c..6219462 100644
+--- a/src/game/server/hl2/vehicle_jeep.h
++++ b/src/game/server/hl2/vehicle_jeep.h
+@@ -45,7 +45,7 @@ public:
+ 	virtual void	SetupMove( CBasePlayer *player, CUserCmd *ucmd, IMoveHelper *pHelper, CMoveData *move );
+ 	virtual void	Use( CBaseEntity *pActivator, CBaseEntity *pCaller, USE_TYPE useType, float value );
+ 	virtual void	DampenEyePosition( Vector &vecVehicleEyePos, QAngle &vecVehicleEyeAngles );
+-	virtual bool	AllowBlockedExit( CBasePlayer *pPlayer, int nRole ) { return false; }
++	virtual bool	AllowBlockedExit( CBaseCombatCharacter *pPlayer, int nRole ) override { return false; }
+ 	virtual bool	CanExitVehicle( CBaseEntity *pEntity );
+ 	virtual bool	IsVehicleBodyInWater() { return m_WaterData.m_bBodyInWater; }
+ 	
+diff --git a/src/game/server/hl2mp/hl2mp_client.cpp b/src/game/server/hl2mp/hl2mp_client.cpp
+index 30d2181..f82611c 100644
+--- a/src/game/server/hl2mp/hl2mp_client.cpp
++++ b/src/game/server/hl2mp/hl2mp_client.cpp
+@@ -33,6 +33,7 @@
+ 
+ void Host_Say( edict_t *pEdict, bool teamonly );
+ 
++static ConVar hl2vr_show_motd( "hl2vr_show_motd", "0", FCVAR_ARCHIVE, "Show the server welcome panel on join." );
+ ConVar sv_motd_unload_on_dismissal( "sv_motd_unload_on_dismissal", "0", 0, "If enabled, the MOTD contents will be unloaded when the player closes the MOTD." );
+ 
+ extern CBaseEntity*	FindPickerEntityClass( CBasePlayer *pPlayer, char *classname );
+@@ -63,6 +64,9 @@ void FinishClientPutInServer( CHL2MP_Player *pPlayer )
+ 		ClientPrint( pPlayer, HUD_PRINTTALK, "You are on team %s1\n", pPlayer->GetTeam()->GetName() );
+ 	}
+ 
++	if ( !hl2vr_show_motd.GetBool() || pPlayer->IsFakeClient() )
++		return;
++
+ 	const ConVar *hostname = cvar->FindVar( "hostname" );
+ 	const char *title = (hostname) ? hostname->GetString() : "MESSAGE OF THE DAY";
+ 
 diff --git a/src/game/server/hl2mp/hl2mp_player.cpp b/src/game/server/hl2mp/hl2mp_player.cpp
-index 9457928..5ba547e 100644
+index 9457928..736667b 100644
 --- a/src/game/server/hl2mp/hl2mp_player.cpp
 +++ b/src/game/server/hl2mp/hl2mp_player.cpp
 @@ -11,6 +11,7 @@
@@ -2122,7 +3673,15 @@ index 9457928..5ba547e 100644
  #include "predicted_viewmodel.h"
  #include "in_buttons.h"
  #include "hl2mp_gamerules.h"
-@@ -90,6 +91,14 @@ IMPLEMENT_SERVERCLASS_ST(CHL2MP_Player, DT_HL2MP_Player)
+@@ -36,6 +37,7 @@ CBaseEntity	 *g_pLastRebelSpawn = NULL;
+ extern CBaseEntity				*g_pLastSpawn;
+ 
+ ConVar hl2mp_spawn_frag_fallback_radius( "hl2mp_spawn_frag_fallback_radius", "48", FCVAR_NONE, "If no spawns are available, kill players with this radius to allow new players to spawn." );
++ConVar hl2vr_coop_checkpoints( "hl2vr_coop_checkpoints", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Enable automatic safe ground checkpoints and spawn protection on HL2 campaign maps." );
+ 
+ #define HL2MP_COMMAND_MAX_RATE 0.3
+ 
+@@ -90,6 +92,14 @@ IMPLEMENT_SERVERCLASS_ST(CHL2MP_Player, DT_HL2MP_Player)
  	SendPropEHandle( SENDINFO( m_hRagdoll ) ),
  	SendPropInt( SENDINFO( m_iSpawnInterpCounter), 4 ),
  	SendPropInt( SENDINFO( m_iPlayerSoundType), 3 ),
@@ -2137,7 +3696,7 @@ index 9457928..5ba547e 100644
  	
  	SendPropExclude( "DT_BaseAnimating", "m_flPoseParameter" ),
  	SendPropExclude( "DT_BaseFlex", "m_viewtarget" ),
-@@ -151,6 +160,15 @@ CHL2MP_Player::CHL2MP_Player() : m_PlayerAnimState( this )
+@@ -151,6 +161,53 @@ CHL2MP_Player::CHL2MP_Player() : m_PlayerAnimState( this )
  
  	m_iSpawnInterpCounter = 0;
  
@@ -2149,11 +3708,1331 @@ index 9457928..5ba547e 100644
 +	m_vecVRRightHandPos.Init();
 +	m_angVRRightHandAng.Init();
 +	m_flLastVRPoseCmdTime = 0.0f;
++	for ( int h = 0; h < 2; ++h )
++	{
++		m_pVRHandPhys[h] = NULL;
++		m_vecVRHandVel[h].Init();
++		m_nVRHandVelHistHead[h] = 0;
++		for ( int k = 0; k < kVRHandVelHistCount; ++k )
++			m_vecVRHandVelHist[h][k].Init();
++		m_vecLastVRHandWorld[h].Init();
++		m_bHasLastVRHandWorld[h] = false;
++	}
++	m_vecLastVRMeleeTip.Init();
++	m_vecLastVRMeleeHand.Init();
++	m_vecVRMeleeSwingDir.Init();
++	m_flVRMeleeSwingArc = 0.0f;
++	m_flVRMeleePeakSpeed = 0.0f;
++	m_bHasLastVRMeleeTip = false;
++	m_flNextVRMeleeSwingTime = 0.0f;
++
++	m_nVRGripMask = 0;
++	m_bVRClimbHeld[0] = m_bVRClimbHeld[1] = false;
++	m_vecVRClimbLastHandLocal[0].Init();
++	m_vecVRClimbLastHandLocal[1].Init();
++	m_nVRClimbActiveHand = -1;
++	m_bVRClimbing = false;
++	m_vecVRClimbVel.Init();
++
++	m_szCheckpointMap[0] = '\0';
++	for ( int i = 0; i < kSafeCheckpointHistory; ++i )
++	{
++		m_SafeCheckpoints[i].vecOrigin.Init();
++		m_SafeCheckpoints[i].angView.Init();
++		m_SafeCheckpoints[i].bValid = false;
++	}
++	m_nSafeCheckpointHead = 0;
++	m_bRespawningAfterDeath = false;
++	m_flNextCheckpointSampleTime = 0.0f;
++	m_flLastDamageTime = -100.0f;
++	m_flSpawnProtectUntil = 0.0f;
 +
      m_bEnterObserver = false;
  	m_bReady = false;
  
-@@ -622,7 +640,18 @@ void CHL2MP_Player::PostThink( void )
+@@ -161,11 +218,13 @@ CHL2MP_Player::CHL2MP_Player() : m_PlayerAnimState( this )
+ 
+ CHL2MP_Player::~CHL2MP_Player( void )
+ {
+-
++	DestroyVRHandPhysics();
+ }
+ 
+ void CHL2MP_Player::UpdateOnRemove( void )
+ {
++	DestroyVRHandPhysics();
++
+ 	if ( m_hRagdoll )
+ 	{
+ 		UTIL_RemoveImmediate( m_hRagdoll );
+@@ -239,8 +298,461 @@ void CHL2MP_Player::GiveAllItems( void )
+ 	
+ }
+ 
++static ConVar hl2vr_coop_campaign_weapons( "hl2vr_coop_campaign_weapons", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Use authentic Half-Life 2 campaign weapon & HEV suit progression on campaign maps instead of HL2MP deathmatch loadout." );
++
++namespace
++{
++	static const int kCoopMaxWeapons = 16;
++	static const int kCoopMaxPlayers = 32;
++
++	struct CoopLoadout_t
++	{
++		bool bValid;
++		bool bHasSuit;
++		int nUserId;
++		int nHealth;
++		int nArmor;
++		int nWeaponCount;
++		char szWeapons[kCoopMaxWeapons][32];
++		int nAmmo[MAX_AMMO_TYPES];
++		char szActiveWeapon[32];
++
++		void Reset()
++		{
++			memset( this, 0, sizeof( *this ) );
++		}
++
++		bool HasWeapon( const char *pszName ) const
++		{
++			if ( !pszName || !pszName[0] )
++				return false;
++			for ( int i = 0; i < nWeaponCount; ++i )
++			{
++				if ( !Q_stricmp( szWeapons[i], pszName ) )
++					return true;
++			}
++			return false;
++		}
++
++		void AddWeapon( const char *pszName )
++		{
++			if ( !pszName || !pszName[0] || HasWeapon( pszName ) || nWeaponCount >= kCoopMaxWeapons )
++				return;
++			Q_strncpy( szWeapons[nWeaponCount++], pszName, sizeof( szWeapons[0] ) );
++		}
++	};
++
++	struct CoopTransitionState_t
++	{
++		bool bValid;
++		char szTargetMap[64];
++		CoopLoadout_t teamLoadout;
++		int nPlayerCount;
++		CoopLoadout_t players[kCoopMaxPlayers];
++		bool bConsumed[kCoopMaxPlayers];
++	};
++
++	struct CoopMapProgress_t
++	{
++		char szMapName[64];
++		CoopLoadout_t teamLoadout;
++	};
++
++	static CoopTransitionState_t s_CoopTransition;
++	static CoopMapProgress_t s_CoopMapProgress;
++
++	static bool IsHL2CampaignMap( const char *pszMap )
++	{
++		if ( !pszMap || !pszMap[0] )
++			return false;
++		return ( !Q_strnicmp( pszMap, "d1_", 3 ) ||
++				 !Q_strnicmp( pszMap, "d2_", 3 ) ||
++				 !Q_strnicmp( pszMap, "d3_", 3 ) ||
++				 !Q_strnicmp( pszMap, "ep1_", 4 ) ||
++				 !Q_strnicmp( pszMap, "ep2_", 4 ) ||
++				 !Q_strnicmp( pszMap, "background", 10 ) );
++	}
++
++	static bool IsCoopShareableWeapon( const char *pszName )
++	{
++		if ( !pszName || !pszName[0] )
++			return false;
++		return ( !Q_stricmp( pszName, "weapon_crowbar" ) ||
++				 !Q_stricmp( pszName, "weapon_physcannon" ) ||
++				 !Q_stricmp( pszName, "weapon_pistol" ) ||
++				 !Q_stricmp( pszName, "weapon_357" ) ||
++				 !Q_stricmp( pszName, "weapon_smg1" ) ||
++				 !Q_stricmp( pszName, "weapon_ar2" ) ||
++				 !Q_stricmp( pszName, "weapon_shotgun" ) ||
++				 !Q_stricmp( pszName, "weapon_crossbow" ) ||
++				 !Q_stricmp( pszName, "weapon_rpg" ) );
++	}
++
++	static void AddAmmoByName( CoopLoadout_t &out, const char *pszAmmoName, int nAmount )
++	{
++		int idx = GetAmmoDef()->Index( pszAmmoName );
++		if ( idx >= 0 && idx < MAX_AMMO_TYPES && nAmount > out.nAmmo[idx] )
++		{
++			out.nAmmo[idx] = nAmount;
++		}
++	}
++
++	static void PopulateCanonicalHL2Loadout( const char *pszMap, CoopLoadout_t &out )
++	{
++		out.Reset();
++		out.bValid = true;
++		out.nHealth = 100;
++		out.nArmor = 0;
++
++		if ( !pszMap || !pszMap[0] )
++			return;
++
++		// Trainstation 01..05: no HEV suit, no weapons (suit is picked up in Kleiner's lab on 05).
++		if ( !Q_stricmp( pszMap, "d1_trainstation_01" ) ||
++			 !Q_stricmp( pszMap, "d1_trainstation_02" ) ||
++			 !Q_stricmp( pszMap, "d1_trainstation_03" ) ||
++			 !Q_stricmp( pszMap, "d1_trainstation_04" ) ||
++			 !Q_stricmp( pszMap, "d1_trainstation_05" ) ||
++			 !Q_strnicmp( pszMap, "background", 10 ) )
++		{
++			return;
++		}
++
++		// From d1_trainstation_06 onward, Gordon wears the HEV suit.
++		out.bHasSuit = true;
++
++		// d1_trainstation_06: HEV suit only; Barney drops the crowbar on this map.
++		if ( !Q_stricmp( pszMap, "d1_trainstation_06" ) )
++		{
++			return;
++		}
++
++		// Citadel confiscation maps (d3_citadel_03..05, d3_breen_01): gravity gun only.
++		if ( !Q_stricmp( pszMap, "d3_citadel_03" ) ||
++			 !Q_stricmp( pszMap, "d3_citadel_04" ) ||
++			 !Q_stricmp( pszMap, "d3_citadel_05" ) ||
++			 !Q_stricmp( pszMap, "d3_breen_01" ) )
++		{
++			out.AddWeapon( "weapon_physcannon" );
++			Q_strncpy( out.szActiveWeapon, "weapon_physcannon", sizeof( out.szActiveWeapon ) );
++			return;
++		}
++
++		// Episode 1 / Episode 2 fallback: start with gravity gun (no HL2MP deathmatch kit).
++		if ( !Q_strnicmp( pszMap, "ep1_", 4 ) || !Q_strnicmp( pszMap, "ep2_", 4 ) )
++		{
++			out.AddWeapon( "weapon_physcannon" );
++			Q_strncpy( out.szActiveWeapon, "weapon_physcannon", sizeof( out.szActiveWeapon ) );
++			return;
++		}
++
++		// Standard HL2 chapter progression when a map is loaded directly without a transition.
++		out.AddWeapon( "weapon_crowbar" );
++		Q_strncpy( out.szActiveWeapon, "weapon_crowbar", sizeof( out.szActiveWeapon ) );
++
++		if ( !Q_stricmp( pszMap, "d1_canals_01" ) )
++			return;
++
++		out.AddWeapon( "weapon_pistol" );
++		AddAmmoByName( out, "Pistol", 36 );
++		Q_strncpy( out.szActiveWeapon, "weapon_pistol", sizeof( out.szActiveWeapon ) );
++
++		if ( !Q_stricmp( pszMap, "d1_canals_01a" ) ||
++			 !Q_stricmp( pszMap, "d1_canals_02" ) ||
++			 !Q_stricmp( pszMap, "d1_canals_03" ) )
++			return;
++
++		out.AddWeapon( "weapon_smg1" );
++		AddAmmoByName( out, "SMG1", 45 );
++		Q_strncpy( out.szActiveWeapon, "weapon_smg1", sizeof( out.szActiveWeapon ) );
++
++		if ( !Q_stricmp( pszMap, "d1_canals_05" ) ||
++			 !Q_stricmp( pszMap, "d1_canals_06" ) ||
++			 !Q_stricmp( pszMap, "d1_canals_07" ) )
++			return;
++
++		out.AddWeapon( "weapon_357" );
++		AddAmmoByName( out, "357", 6 );
++
++		if ( !Q_stricmp( pszMap, "d1_canals_08" ) )
++			return;
++
++		out.AddWeapon( "weapon_frag" );
++		AddAmmoByName( out, "Grenade", 2 );
++
++		if ( !Q_strnicmp( pszMap, "d1_canals_", 10 ) ||
++			 !Q_stricmp( pszMap, "d1_eli_01" ) ||
++			 !Q_stricmp( pszMap, "d1_eli_02" ) )
++			return;
++
++		// After Alyx gives the gravity gun on d1_eli_02:
++		out.AddWeapon( "weapon_physcannon" );
++		Q_strncpy( out.szActiveWeapon, "weapon_physcannon", sizeof( out.szActiveWeapon ) );
++
++		if ( !Q_stricmp( pszMap, "d1_town_01" ) )
++			return;
++
++		out.AddWeapon( "weapon_shotgun" );
++		AddAmmoByName( out, "Buckshot", 12 );
++
++		if ( !Q_strnicmp( pszMap, "d1_town_", 8 ) ||
++			 !Q_stricmp( pszMap, "d2_coast_01" ) ||
++			 !Q_stricmp( pszMap, "d2_coast_03" ) )
++			return;
++
++		out.AddWeapon( "weapon_ar2" );
++		AddAmmoByName( out, "AR2", 30 );
++		out.AddWeapon( "weapon_rpg" );
++		AddAmmoByName( out, "RPG_Round", 1 );
++
++		if ( !Q_stricmp( pszMap, "d2_coast_04" ) ||
++			 !Q_stricmp( pszMap, "d2_coast_05" ) ||
++			 !Q_stricmp( pszMap, "d2_coast_07" ) )
++			return;
++
++		out.AddWeapon( "weapon_crossbow" );
++		AddAmmoByName( out, "XBowBolt", 4 );
++	}
++
++	static void CapturePlayerLoadout( CBasePlayer *pPlayer, CoopLoadout_t &out )
++	{
++		out.Reset();
++		if ( !pPlayer )
++			return;
++
++		out.bValid = true;
++		out.bHasSuit = pPlayer->IsSuitEquipped();
++		out.nUserId = engine->GetPlayerUserId( pPlayer->edict() );
++		out.nHealth = clamp( pPlayer->GetHealth(), 25, 100 );
++		out.nArmor = clamp( pPlayer->ArmorValue(), 0, 100 );
++
++		for ( int i = 0; i < pPlayer->WeaponCount(); ++i )
++		{
++			CBaseCombatWeapon *pWpn = pPlayer->GetWeapon( i );
++			if ( pWpn && pWpn->GetClassname() )
++			{
++				out.AddWeapon( pWpn->GetClassname() );
++			}
++		}
++
++		for ( int a = 0; a < MAX_AMMO_TYPES; ++a )
++		{
++			out.nAmmo[a] = pPlayer->GetAmmoCount( a );
++		}
++
++		CBaseCombatWeapon *pActive = pPlayer->GetActiveWeapon();
++		if ( pActive && pActive->GetClassname() )
++		{
++			Q_strncpy( out.szActiveWeapon, pActive->GetClassname(), sizeof( out.szActiveWeapon ) );
++		}
++	}
++
++	static void ApplyLoadoutToPlayer( CHL2MP_Player *pPlayer, const CoopLoadout_t &loadout, bool bApplyHealthArmor )
++	{
++		if ( !pPlayer )
++			return;
++
++		// Multiplayer spawn equips the HEV by default. Restore the negative
++		// state too, including after a temporary non-campaign level.
++		if ( loadout.bHasSuit || s_CoopMapProgress.teamLoadout.bHasSuit )
++			pPlayer->EquipSuit( false );
++		else if ( pPlayer->IsSuitEquipped() )
++			pPlayer->RemoveSuit();
++
++		// Give ammo first so weapons start with expected reserve counts
++		for ( int a = 0; a < MAX_AMMO_TYPES; ++a )
++		{
++			if ( loadout.nAmmo[a] > 0 )
++			{
++				pPlayer->SetAmmoCount( loadout.nAmmo[a], a );
++			}
++		}
++
++		for ( int i = 0; i < loadout.nWeaponCount; ++i )
++		{
++			if ( loadout.szWeapons[i][0] && !pPlayer->Weapon_OwnsThisType( loadout.szWeapons[i] ) )
++			{
++				pPlayer->GiveNamedItem( loadout.szWeapons[i] );
++			}
++		}
++
++		// Direct HL2 chapter starts (e.g. d1_canals_06, d2_coast_01) place spare item_suit /
++		// starter weapons right on info_player_start for Valve dev testing. Clean up redundant
++		// unowned starter pickups next to the player when the canonical loadout already granted them.
++		if ( pPlayer->IsSuitEquipped() )
++		{
++			CBaseEntity *pNear = NULL;
++			for ( CEntitySphereQuery sphere( pPlayer->GetAbsOrigin(), 112.0f ); ( pNear = sphere.GetCurrentEntity() ) != NULL; sphere.NextEntity() )
++			{
++				if ( !pNear || pNear == pPlayer || pNear->GetOwnerEntity() != NULL )
++					continue;
++				if ( pNear->GetEntityName() != NULL_STRING )
++					continue; // never remove scripted/named map entities
++
++				const char *pszCls = pNear->GetClassname();
++				if ( FStrEq( pszCls, "item_suit" ) )
++				{
++					UTIL_Remove( pNear );
++				}
++				else if ( !Q_strnicmp( pszCls, "weapon_", 7 ) && pPlayer->Weapon_OwnsThisType( pszCls ) )
++				{
++					UTIL_Remove( pNear );
++				}
++			}
++		}
++
++		if ( bApplyHealthArmor )
++		{
++			if ( loadout.nHealth > 0 )
++				pPlayer->SetHealth( clamp( loadout.nHealth, 25, 100 ) );
++			if ( loadout.nArmor > 0 )
++				pPlayer->SetArmorValue( clamp( loadout.nArmor, 0, 100 ) );
++		}
++
++		// Select active weapon if player actually owns any weapon
++		CBaseCombatWeapon *pSelect = NULL;
++		if ( loadout.szActiveWeapon[0] )
++		{
++			pSelect = pPlayer->Weapon_OwnsThisType( loadout.szActiveWeapon );
++		}
++		if ( !pSelect )
++		{
++			const char *kPrefOrder[] = { "weapon_physcannon", "weapon_ar2", "weapon_smg1", "weapon_shotgun", "weapon_pistol", "weapon_crowbar" };
++			for ( int i = 0; i < ARRAYSIZE( kPrefOrder ) && !pSelect; ++i )
++			{
++				pSelect = pPlayer->Weapon_OwnsThisType( kPrefOrder[i] );
++			}
++		}
++		if ( !pSelect && pPlayer->WeaponCount() > 0 )
++		{
++			pSelect = pPlayer->GetWeapon( 0 );
++		}
++		if ( pSelect )
++		{
++			pPlayer->Weapon_Switch( pSelect );
++		}
++	}
++
++	static void EnsureCampaignMapProgressInitialized( const char *pszMap )
++	{
++		if ( !pszMap || !pszMap[0] )
++			return;
++		if ( !Q_stricmp( s_CoopMapProgress.szMapName, pszMap ) )
++			return;
++
++		Q_strncpy( s_CoopMapProgress.szMapName, pszMap, sizeof( s_CoopMapProgress.szMapName ) );
++
++		if ( s_CoopTransition.bValid && !Q_stricmp( s_CoopTransition.szTargetMap, pszMap ) )
++		{
++			s_CoopMapProgress.teamLoadout = s_CoopTransition.teamLoadout;
++		}
++		else
++		{
++			// Direct map load (e.g. `map d1_trainstation_01` or Create Server): clear stale transition data.
++			s_CoopTransition.bValid = false;
++			s_CoopTransition.szTargetMap[0] = '\0';
++			s_CoopTransition.nPlayerCount = 0;
++			PopulateCanonicalHL2Loadout( pszMap, s_CoopMapProgress.teamLoadout );
++		}
++	}
++}
++
++void HL2Coop_SaveTransitionLoadout( const char *pszNextMap )
++{
++	memset( &s_CoopTransition, 0, sizeof( s_CoopTransition ) );
++	if ( !pszNextMap || !pszNextMap[0] || !hl2vr_coop_campaign_weapons.GetBool() || !IsHL2CampaignMap( pszNextMap ) )
++		return;
++
++	s_CoopTransition.bValid = true;
++	Q_strncpy( s_CoopTransition.szTargetMap, pszNextMap, sizeof( s_CoopTransition.szTargetMap ) );
++	s_CoopTransition.teamLoadout.Reset();
++	s_CoopTransition.teamLoadout.bValid = true;
++	s_CoopTransition.teamLoadout.nHealth = 100;
++
++	for ( int i = 1; i <= gpGlobals->maxClients && s_CoopTransition.nPlayerCount < kCoopMaxPlayers; ++i )
++	{
++		CBasePlayer *pPlr = UTIL_PlayerByIndex( i );
++		if ( !pPlr )
++			continue;
++
++		CoopLoadout_t &entry = s_CoopTransition.players[s_CoopTransition.nPlayerCount++];
++		CapturePlayerLoadout( pPlr, entry );
++
++		if ( entry.bHasSuit )
++			s_CoopTransition.teamLoadout.bHasSuit = true;
++		for ( int w = 0; w < entry.nWeaponCount; ++w )
++		{
++			s_CoopTransition.teamLoadout.AddWeapon( entry.szWeapons[w] );
++		}
++		for ( int a = 0; a < MAX_AMMO_TYPES; ++a )
++		{
++			if ( entry.nAmmo[a] > s_CoopTransition.teamLoadout.nAmmo[a] )
++				s_CoopTransition.teamLoadout.nAmmo[a] = entry.nAmmo[a];
++		}
++		if ( !s_CoopTransition.teamLoadout.szActiveWeapon[0] && entry.szActiveWeapon[0] )
++		{
++			Q_strncpy( s_CoopTransition.teamLoadout.szActiveWeapon, entry.szActiveWeapon, sizeof( s_CoopTransition.teamLoadout.szActiveWeapon ) );
++		}
++	}
++
++	// Preserve suit state if already unlocked earlier on this map
++	if ( s_CoopMapProgress.teamLoadout.bHasSuit )
++		s_CoopTransition.teamLoadout.bHasSuit = true;
++}
++
++void HL2Coop_OnSuitPickedUp( CBasePlayer *pPicker )
++{
++	const char *pszMap = STRING( gpGlobals->mapname );
++	if ( !hl2vr_coop_campaign_weapons.GetBool() || !IsHL2CampaignMap( pszMap ) )
++		return;
++
++	EnsureCampaignMapProgressInitialized( pszMap );
++	s_CoopMapProgress.teamLoadout.bHasSuit = true;
++
++	// In co-op, when one player dons the scripted HEV suit (e.g. Kleiner's lab),
++	// equip teammates as well so nobody is stuck without the suit for the rest of the campaign.
++	if ( gpGlobals->maxClients > 1 )
++	{
++		for ( int i = 1; i <= gpGlobals->maxClients; ++i )
++		{
++			CBasePlayer *pOther = UTIL_PlayerByIndex( i );
++			if ( pOther && pOther != pPicker && pOther->IsAlive() && !pOther->IsSuitEquipped() )
++			{
++				pOther->EquipSuit( false );
++			}
++		}
++	}
++}
++
+ void CHL2MP_Player::GiveDefaultItems( void )
+ {
++	const char *pszMap = STRING( gpGlobals->mapname );
++	if ( hl2vr_coop_campaign_weapons.GetBool() && IsHL2CampaignMap( pszMap ) )
++	{
++		EnsureCampaignMapProgressInitialized( pszMap );
++
++		// If this player came through trigger_changelevel from the previous campaign map,
++		// restore their exact personal inventory once on first spawn.
++		if ( s_CoopTransition.bValid && !Q_stricmp( s_CoopTransition.szTargetMap, pszMap ) )
++		{
++			int myUserId = engine->GetPlayerUserId( edict() );
++			for ( int i = 0; i < s_CoopTransition.nPlayerCount; ++i )
++			{
++				if ( !s_CoopTransition.bConsumed[i] && s_CoopTransition.players[i].nUserId == myUserId )
++				{
++					s_CoopTransition.bConsumed[i] = true;
++					ApplyLoadoutToPlayer( this, s_CoopTransition.players[i], true );
++					return;
++				}
++			}
++		}
++
++		// Direct map load, late-joining co-op teammate, or respawn after death on this map:
++		// use the canonical HL2 loadout for this chapter plus anything already unlocked on this map.
++		ApplyLoadoutToPlayer( this, s_CoopMapProgress.teamLoadout, false );
++		return;
++	}
++
+ 	EquipSuit();
+ 
+ 	CBasePlayer::GiveAmmo( 255,	"Pistol");
+@@ -253,8 +765,10 @@ void CHL2MP_Player::GiveDefaultItems( void )
+ 	{
+ 		GiveNamedItem( "weapon_stunstick" );
+ 	}
+-	else if ( GetPlayerModelType() == PLAYER_SOUNDS_CITIZEN )
++	else if ( GetPlayerModelType() == PLAYER_SOUNDS_CITIZEN &&
++			  !FStrEq( STRING( gpGlobals->mapname ), "d1_trainstation_06" ) )
+ 	{
++		// Barney's crowbar pickup enables the attack trigger on trainstation_06.
+ 		GiveNamedItem( "weapon_crowbar" );
+ 	}
+ 	
+@@ -296,116 +810,703 @@ void CHL2MP_Player::PickDefaultSpawnTeam( void )
+ 					engine->ClientCommand ( edict(), szReturnString );
+ 				}
+ 
+-				ChangeTeam( TEAM_UNASSIGNED );
++				ChangeTeam( TEAM_UNASSIGNED );
++			}
++		}
++		else
++		{
++			CTeam *pCombine = g_Teams[TEAM_COMBINE];
++			CTeam *pRebels = g_Teams[TEAM_REBELS];
++
++			if ( pCombine == NULL || pRebels == NULL )
++			{
++				ChangeTeam( random->RandomInt( TEAM_COMBINE, TEAM_REBELS ) );
++			}
++			else
++			{
++				if ( pCombine->GetNumPlayers() > pRebels->GetNumPlayers() )
++				{
++					ChangeTeam( TEAM_REBELS );
++				}
++				else if ( pCombine->GetNumPlayers() < pRebels->GetNumPlayers() )
++				{
++					ChangeTeam( TEAM_COMBINE );
++				}
++				else
++				{
++					ChangeTeam( random->RandomInt( TEAM_COMBINE, TEAM_REBELS ) );
++				}
++			}
++		}
++	}
++}
++
++//-----------------------------------------------------------------------------
++// Purpose: Sets HL2 specific defaults.
++//-----------------------------------------------------------------------------
++void CHL2MP_Player::Spawn(void)
++{
++	DestroyVRHandPhysics();
++
++	m_flNextModelChangeTime = 0.0f;
++	m_flNextTeamChangeTime = 0.0f;
++
++	PickDefaultSpawnTeam();
++
++	BaseClass::Spawn();
++
++	if ( !IsObserver() )
++	{
++		const char *pszMap = STRING( gpGlobals->mapname );
++		if ( !pszMap || Q_stricmp( m_szCheckpointMap, pszMap ) != 0 )
++		{
++			Q_strncpy( m_szCheckpointMap, pszMap ? pszMap : "", sizeof( m_szCheckpointMap ) );
++			for ( int i = 0; i < kSafeCheckpointHistory; ++i )
++				m_SafeCheckpoints[i].bValid = false;
++			m_nSafeCheckpointHead = 0;
++			m_bRespawningAfterDeath = false;
++		}
++		else if ( m_bRespawningAfterDeath )
++		{
++			TrySpawnAtSafeCheckpoint();
++		}
++
++		pl.deadflag = false;
++		RemoveSolidFlags( FSOLID_NOT_SOLID );
++
++		RemoveEffects( EF_NODRAW );
++		
++		GiveDefaultItems();
++	}
++
++	SetNumAnimOverlays( 3 );
++	ResetAnimation();
++
++	m_nRenderFX = kRenderNormal;
++
++	m_Local.m_iHideHUD = 0;
++	
++	AddFlag(FL_ONGROUND); // set the player on the ground at the start of the round.
++
++	m_impactEnergyScale = HL2MPPLAYER_PHYSDAMAGE_SCALE;
++
++	if ( HL2MPRules()->IsIntermission() )
++	{
++		AddFlag( FL_FROZEN );
++	}
++	else
++	{
++		RemoveFlag( FL_FROZEN );
++	}
++
++	m_iSpawnInterpCounter = (m_iSpawnInterpCounter + 1) % 8;
++
++	m_Local.m_bDucked = false;
++
++	SetPlayerUnderwater(false);
++
++	m_bReady = false;
++}
++
++bool CHL2MP_Player::ValidatePlayerModel( const char *pModel )
++{
++	int iModels = ARRAYSIZE( g_ppszRandomCitizenModels );
++	int i;	
++
++	for ( i = 0; i < iModels; ++i )
++	{
++		if ( !Q_stricmp( g_ppszRandomCitizenModels[i], pModel ) )
++		{
++			return true;
++		}
++	}
++
++	iModels = ARRAYSIZE( g_ppszRandomCombineModels );
++
++	for ( i = 0; i < iModels; ++i )
++	{
++	   	if ( !Q_stricmp( g_ppszRandomCombineModels[i], pModel ) )
++		{
++			return true;
++		}
++	}
++
++	return false;
++}
++
++ConVar hl2mp_allow_pickup( "hl2mp_allow_pickup", "1", FCVAR_GAMEDLL );
++ConVar hl2vr_hand_physics( "hl2vr_hand_physics", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Enable physical VR hand collision interaction with props." );
++ConVar hl2vr_melee_swing( "hl2vr_melee_swing", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Enable physical VR swing hits for crowbar and stunstick." );
++ConVar hl2vr_melee_swing_speed( "hl2vr_melee_swing_speed", "165", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Minimum VR melee weapon tip speed (units/sec) required to register a swing hit." );
++ConVar hl2vr_melee_swing_hand_speed( "hl2vr_melee_swing_hand_speed", "55", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Minimum VR hand speed (units/sec) required so gentle wrist wiggle does not hit." );
++ConVar hl2vr_melee_swing_arc( "hl2vr_melee_swing_arc", "10", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Minimum continuous VR melee swing arc distance (inches) before impact registers." );
++ConVar hl2vr_wall_climb( "hl2vr_wall_climb", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Enable VR wall and ledge climbing by grabbing solid surfaces with Left/Right Grip." );
++
++static const unsigned short kHL2VRHandPhysGameIndex = 0x7F56;
++
++Vector CHL2MP_Player::GetVRHandThrowVelocity( int nHand ) const
++{
++	int h = ( nHand == 0 ) ? 0 : 1;
++	// Pick peak velocity over the last ~120ms so slight deceleration right before clicking release never kills the throw
++	Vector vecBest = m_vecVRHandVel[h];
++	float flBestSqr = vecBest.LengthSqr();
++	for ( int k = 0; k < kVRHandVelHistCount; ++k )
++	{
++		float flSqr = m_vecVRHandVelHist[h][k].LengthSqr();
++		if ( flSqr > flBestSqr )
++		{
++			flBestSqr = flSqr;
++			vecBest = m_vecVRHandVelHist[h][k];
++		}
++	}
++	return vecBest;
++}
++
++void CHL2MP_Player::DestroyVRHandPhysics( void )
++{
++	for ( int h = 0; h < 2; ++h )
++	{
++		if ( m_pVRHandPhys[h] )
++		{
++			if ( physenv )
++			{
++				physenv->DestroyObject( m_pVRHandPhys[h] );
++			}
++			m_pVRHandPhys[h] = NULL;
++		}
++		m_vecVRHandVel[h].Init();
++		m_nVRHandVelHistHead[h] = 0;
++		for ( int k = 0; k < kVRHandVelHistCount; ++k )
++			m_vecVRHandVelHist[h][k].Init();
++		m_vecLastVRHandWorld[h].Init();
++		m_bHasLastVRHandWorld[h] = false;
++	}
++	m_vecLastVRMeleeTip.Init();
++	m_vecLastVRMeleeHand.Init();
++	m_vecVRMeleeSwingDir.Init();
++	m_flVRMeleeSwingArc = 0.0f;
++	m_flVRMeleePeakSpeed = 0.0f;
++	m_bHasLastVRMeleeTip = false;
++	ReleaseVRWallClimb( false );
++}
++
++static bool CanVRHandGrabWall( CHL2MP_Player *pPlayer, const Vector &vecHandWorld, Vector &vecOutAnchor )
++{
++	// Probe around the hand with a compact 10-unit hull for any solid static wall, ledge, fence, or brush
++	static const Vector kProbeDirs[7] = {
++		Vector(  0.0f,  0.0f,  0.0f ),
++		Vector(  9.0f,  0.0f,  0.0f ),
++		Vector( -9.0f,  0.0f,  0.0f ),
++		Vector(  0.0f,  9.0f,  0.0f ),
++		Vector(  0.0f, -9.0f,  0.0f ),
++		Vector(  0.0f,  0.0f,  9.0f ),
++		Vector(  0.0f,  0.0f, -9.0f )
++	};
++
++	const Vector vecMins( -5.0f, -5.0f, -5.0f );
++	const Vector vecMaxs(  5.0f,  5.0f,  5.0f );
++
++	for ( int i = 0; i < 7; ++i )
++	{
++		trace_t tr;
++		UTIL_TraceHull( vecHandWorld, vecHandWorld + kProbeDirs[i], vecMins, vecMaxs,
++			MASK_PLAYERSOLID, pPlayer, COLLISION_GROUP_NONE, &tr );
++		if ( tr.startsolid || tr.fraction < 1.0f )
++		{
++			if ( tr.m_pEnt )
++			{
++				// Allow grabbing world brushes, ledges, ladders, fences, static props, and brush movers (not NPCs/players/small loose props)
++				if ( tr.m_pEnt->IsPlayer() || tr.m_pEnt->IsNPC() )
++					continue;
++				if ( !tr.m_pEnt->IsWorld() &&
++					 tr.m_pEnt->GetMoveType() != MOVETYPE_NONE &&
++					 tr.m_pEnt->GetMoveType() != MOVETYPE_PUSH )
++					continue;
++			}
++			vecOutAnchor = vecHandWorld;
++			return true;
++		}
++	}
++
++	return false;
++}
++
++void CHL2MP_Player::ReleaseVRWallClimb( bool bApplyFling )
++{
++	const bool bWasClimbing = m_bVRClimbing;
++	m_bVRClimbHeld[0] = m_bVRClimbHeld[1] = false;
++	m_nVRClimbActiveHand = -1;
++	m_bVRClimbing = false;
++
++	if ( !bWasClimbing )
++		return;
++
++	if ( GetMoveType() == MOVETYPE_FLY )
++	{
++		SetMoveType( MOVETYPE_WALK );
++	}
++	SetGravity( 0.0f );
++	m_Local.m_flFallVelocity = 0.0f;
++
++	if ( bApplyFling && IsAlive() && !IsObserver() && !GetVehicle() )
++	{
++		Vector vecFling = m_vecVRClimbVel * 1.15f;
++		if ( vecFling.z > 25.0f )
++		{
++			// Slight upward boost when pulling up over a roof/ledge edge
++			vecFling.z += 40.0f;
++		}
++		float flSpeed = vecFling.Length();
++		if ( flSpeed > 380.0f )
++		{
++			vecFling *= ( 380.0f / flSpeed );
++		}
++		SetAbsVelocity( vecFling );
++	}
++	m_vecVRClimbVel.Init();
++}
++
++void CHL2MP_Player::UpdateVRWallClimb( float dt )
++{
++	if ( !hl2vr_wall_climb.GetBool() || !IsVRMode() || !IsAlive() || IsObserver() || GetVehicle() )
++	{
++		if ( m_bVRClimbing )
++			ReleaseVRWallClimb( false );
++		return;
++	}
++
++	const Vector vecOrigin = GetAbsOrigin();
++	const Vector handOffsets[2] = { m_vecVRLeftHandPos.Get(), m_vecVRRightHandPos.Get() };
++	const Vector handWorld[2] = { vecOrigin + handOffsets[0], vecOrigin + handOffsets[1] };
++
++	// Process grab / release for Left (0) and Right (1) hands
++	for ( int h = 0; h < 2; ++h )
++	{
++		bool bGrip = ( ( m_nVRGripMask & ( 1 << h ) ) != 0 );
++		if ( h == 1 && GetUseEntity() != NULL )
++		{
++			// Right hand is carrying a prop, do not wall-climb with it
++			bGrip = false;
++		}
++
++		if ( bGrip && !m_bVRClimbHeld[h] )
++		{
++			Vector vecAnchor;
++			if ( CanVRHandGrabWall( this, handWorld[h], vecAnchor ) )
++			{
++				m_bVRClimbHeld[h] = true;
++				m_vecVRClimbLastHandLocal[h] = handOffsets[h];
++				m_nVRClimbActiveHand = h;
++				EmitSound( "Concrete.StepLeft" );
++			}
++		}
++		else if ( !bGrip && m_bVRClimbHeld[h] )
++		{
++			m_bVRClimbHeld[h] = false;
++			if ( m_nVRClimbActiveHand == h )
++			{
++				const int other = 1 - h;
++				if ( m_bVRClimbHeld[other] )
++				{
++					// Seamlessly hand off to the other gripping hand without snapping
++					m_nVRClimbActiveHand = other;
++					m_vecVRClimbLastHandLocal[other] = handOffsets[other];
++				}
++				else
++				{
++					m_nVRClimbActiveHand = -1;
++				}
++			}
++		}
++	}
++
++	if ( m_nVRClimbActiveHand < 0 || !m_bVRClimbHeld[m_nVRClimbActiveHand] )
++	{
++		if ( m_bVRClimbing )
++		{
++			ReleaseVRWallClimb( true );
++		}
++		return;
++	}
++
++	// Active wall climbing: suspend gravity and move strictly by delta of player-local hand offset
++	// (no world-origin feedback loop -> completely eliminates vertical up/down oscillation/jitter!)
++	m_bVRClimbing = true;
++	if ( GetMoveType() != MOVETYPE_FLY )
++	{
++		SetMoveType( MOVETYPE_FLY );
++	}
++	SetGravity( 0.0001f );
++	SetGroundEntity( NULL );
++	RemoveFlag( FL_ONGROUND );
++	m_Local.m_flFallVelocity = 0.0f;
++
++	// If player taps Jump while hanging on a wall, push off upward
++	if ( m_afButtonPressed & IN_JUMP )
++	{
++		Vector vecFwd;
++		AngleVectors( m_angVRHeadAngles.Get(), &vecFwd );
++		vecFwd.z = 0.0f;
++		VectorNormalize( vecFwd );
++		m_vecVRClimbVel = vecFwd * 150.0f + Vector( 0.0f, 0.0f, 250.0f );
++		ReleaseVRWallClimb( true );
++		return;
++	}
++
++	const int active = m_nVRClimbActiveHand;
++	Vector vecLocalHandDelta = handOffsets[active] - m_vecVRClimbLastHandLocal[active];
++	m_vecVRClimbLastHandLocal[active] = handOffsets[active];
++	// Also keep the off-hand's last local sample fresh for seamless handoff
++	const int otherHand = 1 - active;
++	if ( m_bVRClimbHeld[otherHand] )
++	{
++		m_vecVRClimbLastHandLocal[otherHand] = handOffsets[otherHand];
++	}
++
++	// Moving the gripping hand down/back in room space pulls the player up/forward
++	Vector vecDelta = -vecLocalHandDelta;
++	float flDeltaLen = vecDelta.Length();
++	if ( flDeltaLen > 24.0f )
++	{
++		// Ignore sudden tracking jumps / snap turns
++		vecDelta.Init();
++		flDeltaLen = 0.0f;
++	}
++
++	const Vector &hullMins = ( GetFlags() & FL_DUCKING ) ? VEC_DUCK_HULL_MIN : VEC_HULL_MIN;
++	const Vector &hullMaxs = ( GetFlags() & FL_DUCKING ) ? VEC_DUCK_HULL_MAX : VEC_HULL_MAX;
++
++	Vector vecCurPos = vecOrigin;
++	if ( flDeltaLen > 0.05f )
++	{
++		trace_t tr;
++		UTIL_TraceHull( vecCurPos, vecCurPos + vecDelta, hullMins, hullMaxs,
++			MASK_PLAYERSOLID, this, COLLISION_GROUP_PLAYER_MOVEMENT, &tr );
++
++		Vector vecNewPos = tr.endpos;
++		if ( tr.fraction < 1.0f && !tr.startsolid )
++		{
++			// Slide smoothly along the wall plane so the player can climb up & sideways without snagging
++			Vector vecRem = vecDelta * ( 1.0f - tr.fraction );
++			float flInto = DotProduct( vecRem, tr.plane.normal );
++			if ( flInto < 0.0f )
++			{
++				vecRem -= tr.plane.normal * flInto;
++			}
++			if ( vecRem.LengthSqr() > 0.01f )
++			{
++				trace_t tr2;
++				UTIL_TraceHull( vecNewPos, vecNewPos + vecRem, hullMins, hullMaxs,
++					MASK_PLAYERSOLID, this, COLLISION_GROUP_PLAYER_MOVEMENT, &tr2 );
++				vecNewPos = tr2.endpos;
++			}
++		}
++
++		// Apply final safe origin & track smoothed climbing velocity for ledge fling
++		SetAbsOrigin( vecNewPos );
++		SetAbsVelocity( vec3_origin );
++		Vector vecMoved = vecNewPos - vecCurPos;
++		Vector vecInstVel = vecMoved / clamp( dt, 0.004f, 0.1f );
++		m_vecVRClimbVel = m_vecVRClimbVel * 0.45f + vecInstVel * 0.55f;
++	}
++	else
++	{
++		SetAbsVelocity( vec3_origin );
++		m_vecVRClimbVel *= 0.80f;
++	}
++}
++
++void CHL2MP_Player::UpdateVRMeleeSwing( const Vector &vecHandWorld, const QAngle &angHand, float dt )
++{
++	if ( !hl2vr_melee_swing.GetBool() || GetUseEntity() != NULL )
++	{
++		m_bHasLastVRMeleeTip = false;
++		m_flVRMeleeSwingArc = 0.0f;
++		m_flVRMeleePeakSpeed = 0.0f;
++		return;
++	}
++
++	CBaseCombatWeapon *pWeapon = GetActiveWeapon();
++	if ( !pWeapon )
++	{
++		m_bHasLastVRMeleeTip = false;
++		m_flVRMeleeSwingArc = 0.0f;
++		m_flVRMeleePeakSpeed = 0.0f;
++		return;
++	}
++
++	const char *pszClass = pWeapon->GetClassname();
++	const bool bIsCrowbar = FStrEq( pszClass, "weapon_crowbar" );
++	const bool bIsStunstick = FStrEq( pszClass, "weapon_stunstick" );
++	if ( !bIsCrowbar && !bIsStunstick )
++	{
++		m_bHasLastVRMeleeTip = false;
++		m_flVRMeleeSwingArc = 0.0f;
++		m_flVRMeleePeakSpeed = 0.0f;
++		return;
++	}
++
++	Vector vecFwd;
++	AngleVectors( angHand, &vecFwd );
++	const Vector vecCurTip = vecHandWorld + vecFwd * 28.0f;
++
++	if ( !m_bHasLastVRMeleeTip || dt <= 0.0001f )
++	{
++		m_vecLastVRMeleeTip = vecCurTip;
++		m_vecLastVRMeleeHand = vecHandWorld;
++		m_flVRMeleeSwingArc = 0.0f;
++		m_flVRMeleePeakSpeed = 0.0f;
++		m_bHasLastVRMeleeTip = true;
++		return;
++	}
++
++	Vector vecTipDelta = vecCurTip - m_vecLastVRMeleeTip;
++	float flTipDist = vecTipDelta.Length();
++	Vector vecHandDelta = vecHandWorld - m_vecLastVRMeleeHand;
++	float flHandDist = vecHandDelta.Length();
++
++	// Ignore teleports / spawn jumps / snap turns
++	if ( flTipDist > 48.0f || flHandDist > 36.0f )
++	{
++		m_vecLastVRMeleeTip = vecCurTip;
++		m_vecLastVRMeleeHand = vecHandWorld;
++		m_flVRMeleeSwingArc = 0.0f;
++		m_flVRMeleePeakSpeed = 0.0f;
++		return;
++	}
++
++	const float flMinTipSpeed = clamp( hl2vr_melee_swing_speed.GetFloat(), 80.0f, 500.0f );
++	const float flMinHandSpeed = clamp( hl2vr_melee_swing_hand_speed.GetFloat(), 20.0f, 300.0f );
++	const float flMinArc = clamp( hl2vr_melee_swing_arc.GetFloat(), 3.0f, 36.0f );
++
++	const float flTipSpeed = flTipDist / dt;
++	const float flHandSpeed = flHandDist / dt;
++
++	// Build up swing arc only during a genuine arm+weapon swing; resting/touching decays arc immediately
++	if ( flTipSpeed >= flMinTipSpeed * 0.72f && flHandSpeed >= flMinHandSpeed * 0.75f && flTipDist > 0.25f )
++	{
++		Vector vecDir = vecTipDelta / flTipDist;
++		if ( m_flVRMeleeSwingArc > 0.5f && DotProduct( vecDir, m_vecVRMeleeSwingDir ) < 0.25f )
++		{
++			// Swing reversed direction (e.g. pulling back before striking forward) -> start fresh wind-up arc
++			m_flVRMeleeSwingArc = 0.0f;
++			m_flVRMeleePeakSpeed = 0.0f;
++		}
++		m_flVRMeleeSwingArc = Min( m_flVRMeleeSwingArc + flTipDist, 48.0f );
++		m_flVRMeleePeakSpeed = Max( m_flVRMeleePeakSpeed, flTipSpeed );
++		m_vecVRMeleeSwingDir = ( m_flVRMeleeSwingArc > flTipDist + 0.5f )
++			? ( m_vecVRMeleeSwingDir * 0.55f + vecDir * 0.45f )
++			: vecDir;
++		VectorNormalize( m_vecVRMeleeSwingDir );
++	}
++	else
++	{
++		m_flVRMeleeSwingArc = Max( 0.0f, m_flVRMeleeSwingArc - 110.0f * dt );
++		if ( m_flVRMeleeSwingArc <= 0.01f )
++		{
++			m_flVRMeleePeakSpeed = 0.0f;
++		}
++	}
++
++	// Only register a hit when the player has built up a real swing arc AND strikes at speed
++	if ( m_flVRMeleeSwingArc >= flMinArc &&
++		 flTipSpeed >= flMinTipSpeed &&
++		 flHandSpeed >= flMinHandSpeed &&
++		 gpGlobals->curtime >= m_flNextVRMeleeSwingTime )
++	{
++		Vector vecSwingDir = vecTipDelta;
++		if ( VectorNormalize( vecSwingDir ) < 0.001f )
++			vecSwingDir = vecFwd;
++
++		// Sweep along the actual strike motion of the striking half of the crowbar/stunstick
++		trace_t tr;
++		UTIL_TraceHull( m_vecLastVRMeleeTip, vecCurTip, Vector( -3.5f, -3.5f, -3.5f ), Vector( 3.5f, 3.5f, 3.5f ),
++			MASK_SHOT_HULL, this, COLLISION_GROUP_NONE, &tr );
++
++		if ( tr.fraction >= 1.0f )
++		{
++			const Vector vecPrevMid = Lerp( 0.55f, m_vecLastVRMeleeHand, m_vecLastVRMeleeTip );
++			const Vector vecCurMid = Lerp( 0.55f, vecHandWorld, vecCurTip );
++			UTIL_TraceHull( vecPrevMid, vecCurMid, Vector( -3.0f, -3.0f, -3.0f ), Vector( 3.0f, 3.0f, 3.0f ),
++				MASK_SHOT_HULL, this, COLLISION_GROUP_NONE, &tr );
++		}
++
++		// Require hitting an entity/surface in front of the swing (ignore grazing/backing away)
++		bool bValidImpact = ( tr.fraction < 1.0f && !tr.startsolid && tr.m_pEnt && tr.m_pEnt != this );
++		if ( bValidImpact && !tr.m_pEnt->IsNPC() && !tr.m_pEnt->IsPlayer() )
++		{
++			if ( DotProduct( vecSwingDir, -tr.plane.normal ) < 0.15f )
++			{
++				bValidImpact = false;
+ 			}
+ 		}
+-		else
++
++		if ( bValidImpact )
+ 		{
+-			CTeam *pCombine = g_Teams[TEAM_COMBINE];
+-			CTeam *pRebels = g_Teams[TEAM_REBELS];
++			float flImpactSpeed = Max( flTipSpeed, m_flVRMeleePeakSpeed );
++			float flDamage = clamp( RemapVal( flImpactSpeed, flMinTipSpeed, 420.0f, 25.0f, 50.0f ), 25.0f, 50.0f );
+ 
+-			if ( pCombine == NULL || pRebels == NULL )
++			ClearMultiDamage();
++			CTakeDamageInfo dmgInfo( this, pWeapon, flDamage, DMG_CLUB );
++			CalculateMeleeDamageForce( &dmgInfo, vecSwingDir, tr.endpos, 1.8f );
++			tr.m_pEnt->DispatchTraceAttack( dmgInfo, vecSwingDir, &tr );
++			ApplyMultiDamage();
++
++			UTIL_ImpactTrace( &tr, DMG_CLUB );
++
++			// Apply direct physical knock to moveable props
++			IPhysicsObject *pHitPhys = tr.m_pEnt->VPhysicsGetObject();
++			if ( pHitPhys && pHitPhys->IsMoveable() )
+ 			{
+-				ChangeTeam( random->RandomInt( TEAM_COMBINE, TEAM_REBELS ) );
++				pHitPhys->Wake();
++				float flImp = clamp( flImpactSpeed * 1.9f, 220.0f, 640.0f ) * clamp( pHitPhys->GetMass(), 1.0f, 25.0f );
++				pHitPhys->ApplyForceOffset( vecSwingDir * flImp, tr.endpos );
++			}
++
++			bool bHitFlesh = ( tr.m_pEnt->IsNPC() || tr.m_pEnt->IsPlayer() );
++			if ( bIsStunstick )
++			{
++				EmitSound( bHitFlesh ? "Weapon_StunStick.Melee_Hit" : "Weapon_StunStick.Melee_HitWorld" );
+ 			}
+ 			else
+ 			{
+-				if ( pCombine->GetNumPlayers() > pRebels->GetNumPlayers() )
+-				{
+-					ChangeTeam( TEAM_REBELS );
+-				}
+-				else if ( pCombine->GetNumPlayers() < pRebels->GetNumPlayers() )
+-				{
+-					ChangeTeam( TEAM_COMBINE );
+-				}
+-				else
+-				{
+-					ChangeTeam( random->RandomInt( TEAM_COMBINE, TEAM_REBELS ) );
+-				}
++				EmitSound( bHitFlesh ? "Weapon_Crowbar.Melee_Hit" : "Weapon_Crowbar.Melee_HitWorld" );
+ 			}
++
++			m_flNextVRMeleeSwingTime = gpGlobals->curtime + 0.32f;
++			m_flVRMeleeSwingArc = 0.0f;
++			m_flVRMeleePeakSpeed = 0.0f;
+ 		}
+ 	}
++
++	m_vecLastVRMeleeTip = vecCurTip;
++	m_vecLastVRMeleeHand = vecHandWorld;
+ }
+ 
+-//-----------------------------------------------------------------------------
+-// Purpose: Sets HL2 specific defaults.
+-//-----------------------------------------------------------------------------
+-void CHL2MP_Player::Spawn(void)
++void CHL2MP_Player::UpdateVRHandPhysics( void )
+ {
+-	m_flNextModelChangeTime = 0.0f;
+-	m_flNextTeamChangeTime = 0.0f;
+-
+-	PickDefaultSpawnTeam();
+-
+-	BaseClass::Spawn();
+-	
+-	if ( !IsObserver() )
++	if ( !hl2vr_hand_physics.GetBool() || !IsVRMode() || !IsAlive() || IsObserver() || GetVehicle() ||
++		 !physenv || !physcollision || !physprops )
+ 	{
+-		pl.deadflag = false;
+-		RemoveSolidFlags( FSOLID_NOT_SOLID );
+-
+-		RemoveEffects( EF_NODRAW );
+-		
+-		GiveDefaultItems();
++		DestroyVRHandPhysics();
++		return;
+ 	}
+ 
+-	SetNumAnimOverlays( 3 );
+-	ResetAnimation();
+-
+-	m_nRenderFX = kRenderNormal;
+-
+-	m_Local.m_iHideHUD = 0;
+-	
+-	AddFlag(FL_ONGROUND); // set the player on the ground at the start of the round.
+-
+-	m_impactEnergyScale = HL2MPPLAYER_PHYSDAMAGE_SCALE;
+-
+-	if ( HL2MPRules()->IsIntermission() )
++	const Vector &vLeftOff = m_vecVRLeftHandPos.Get();
++	const Vector &vRightOff = m_vecVRRightHandPos.Get();
++	if ( vLeftOff.LengthSqr() < 0.0001f && vRightOff.LengthSqr() < 0.0001f )
+ 	{
+-		AddFlag( FL_FROZEN );
++		return;
+ 	}
+-	else
++
++	static CPhysCollide *s_pVRHandCollide = NULL;
++	if ( !s_pVRHandCollide )
+ 	{
+-		RemoveFlag( FL_FROZEN );
++		s_pVRHandCollide = physcollision->BBoxToCollide( Vector( -3.5f, -3.5f, -3.5f ), Vector( 3.5f, 3.5f, 3.5f ) );
++		if ( !s_pVRHandCollide )
++			return;
+ 	}
+ 
+-	m_iSpawnInterpCounter = (m_iSpawnInterpCounter + 1) % 8;
++	const Vector vecOrigin = GetAbsOrigin();
++	const Vector handOffsets[2] = { vLeftOff, vRightOff };
++	const QAngle handAngles[2] = { m_angVRLeftHandAng.Get(), m_angVRRightHandAng.Get() };
++	const float dt = clamp( gpGlobals->frametime, 0.001f, 0.1f );
+ 
+-	m_Local.m_bDucked = false;
++	for ( int h = 0; h < 2; ++h )
++	{
++		const Vector vecHandWorld = vecOrigin + handOffsets[h];
++		const QAngle &angHand = handAngles[h];
+ 
+-	SetPlayerUnderwater(false);
++		if ( !m_pVRHandPhys[h] )
++		{
++			objectparams_t params = g_PhysDefaultObjectParams;
++			params.pGameData = NULL;
++			params.pName = ( h == 0 ) ? "vr_hand_left" : "vr_hand_right";
++			params.mass = 8.0f;
++			params.inertia = 1.0f;
++			params.damping = 0.0f;
++			params.rotdamping = 0.0f;
++			params.volume = 343.0f;
++			params.enableCollisions = true;
++
++			int matIdx = physprops->GetSurfaceIndex( "flesh" );
++			if ( matIdx < 0 )
++				matIdx = 0;
++
++			IPhysicsObject *pPhys = physenv->CreatePolyObject( s_pVRHandCollide, matIdx, vecHandWorld, angHand, &params );
++			if ( !pPhys )
++				continue;
++
++			pPhys->SetGameIndex( kHL2VRHandPhysGameIndex );
++			pPhys->SetCallbackFlags( 0 );
++			pPhys->EnableGravity( false );
++			pPhys->EnableDrag( false );
++			PhysSetGameFlags( pPhys, FVPHYSICS_NO_PLAYER_PICKUP | FVPHYSICS_NO_IMPACT_DMG | FVPHYSICS_NO_NPC_IMPACT_DMG );
++			pPhys->SetShadow( 220.0f, 360.0f, false, false );
++			pPhys->UpdateShadow( vecHandWorld, angHand, false, 0.0f );
++			pPhys->Wake();
++
++			m_pVRHandPhys[h] = pPhys;
++			m_vecLastVRHandWorld[h] = vecHandWorld;
++			m_bHasLastVRHandWorld[h] = true;
++			m_vecVRHandVel[h].Init();
++			continue;
++		}
+ 
+-	m_bReady = false;
+-}
++		IPhysicsObject *pPhys = m_pVRHandPhys[h];
+ 
+-bool CHL2MP_Player::ValidatePlayerModel( const char *pModel )
+-{
+-	int iModels = ARRAYSIZE( g_ppszRandomCitizenModels );
+-	int i;	
++		// Disable right-hand collider collisions while carrying a prop by hand so it never fights the held prop
++		const bool bShouldCollide = !( h == 1 && GetUseEntity() != NULL );
++		if ( pPhys->IsCollisionEnabled() != bShouldCollide )
++		{
++			pPhys->EnableCollisions( bShouldCollide );
++		}
+ 
+-	for ( i = 0; i < iModels; ++i )
+-	{
+-		if ( !Q_stricmp( g_ppszRandomCitizenModels[i], pModel ) )
++		if ( m_bHasLastVRHandWorld[h] )
+ 		{
+-			return true;
++			Vector vecDelta = vecHandWorld - m_vecLastVRHandWorld[h];
++			float flDist = vecDelta.Length();
++			if ( flDist > 36.0f )
++			{
++				// Large jump (spawn/teleport/snap): teleport collider without punting nearby props
++				pPhys->SetPosition( vecHandWorld, angHand, true );
++				pPhys->UpdateShadow( vecHandWorld, angHand, false, 0.0f );
++				m_vecVRHandVel[h].Init();
++				for ( int k = 0; k < kVRHandVelHistCount; ++k )
++					m_vecVRHandVelHist[h][k].Init();
++			}
++			else
++			{
++				Vector vecInstVel = vecDelta / dt;
++				float flInstSpeed = vecInstVel.Length();
++				if ( flInstSpeed > 680.0f )
++				{
++					vecInstVel *= ( 680.0f / flInstSpeed );
++				}
++				m_vecVRHandVel[h] = m_vecVRHandVel[h] * 0.45f + vecInstVel * 0.55f;
++				m_vecVRHandVelHist[h][m_nVRHandVelHistHead[h]] = m_vecVRHandVel[h];
++				m_nVRHandVelHistHead[h] = ( m_nVRHandVelHistHead[h] + 1 ) % kVRHandVelHistCount;
++
++				pPhys->Wake();
++				pPhys->UpdateShadow( vecHandWorld, angHand, false, dt );
++			}
++		}
++		else
++		{
++			pPhys->SetPosition( vecHandWorld, angHand, true );
++			pPhys->UpdateShadow( vecHandWorld, angHand, false, 0.0f );
+ 		}
+-	}
+ 
+-	iModels = ARRAYSIZE( g_ppszRandomCombineModels );
++		m_vecLastVRHandWorld[h] = vecHandWorld;
++		m_bHasLastVRHandWorld[h] = true;
+ 
+-	for ( i = 0; i < iModels; ++i )
+-	{
+-	   	if ( !Q_stricmp( g_ppszRandomCombineModels[i], pModel ) )
++		if ( h == 1 )
+ 		{
+-			return true;
++			UpdateVRMeleeSwing( vecHandWorld, angHand, dt );
+ 		}
+ 	}
+-
+-	return false;
+ }
+ 
+-ConVar hl2mp_allow_pickup( "hl2mp_allow_pickup", "0", FCVAR_GAMEDLL );
+-
+ void CHL2MP_Player::PickupObject( CBaseEntity* pObject, bool bLimitMassAndSize )
+ {
+ 	if ( !hl2mp_allow_pickup.GetBool() )
+@@ -432,7 +1533,13 @@ void CHL2MP_Player::SetPlayerTeamModel( void )
+ 		engine->ClientCommand ( edict(), szReturnString );
+ 	}
+ 
+-	if ( GetTeamNumber() == TEAM_COMBINE )
++	// On HL2 co-op campaign maps, preserve the player's chosen model from the Synergy-style selector
++	const bool bKeepChosenCampaignModel = IsHL2CampaignMap( STRING( gpGlobals->mapname ) ) && ValidatePlayerModel( szModelName );
++	if ( bKeepChosenCampaignModel )
++	{
++		m_iModelType = Q_stristr( szModelName, "models/human" ) ? TEAM_REBELS : TEAM_COMBINE;
++	}
++	else if ( GetTeamNumber() == TEAM_COMBINE )
+ 	{
+ 		if ( Q_stristr( szModelName, "models/human") )
+ 		{
+@@ -622,11 +1729,227 @@ void CHL2MP_Player::PostThink( void )
  	m_PlayerAnimState.Update();
  
  	// Store the eye angles pitch so the client can compute its animation state correctly.
@@ -2173,10 +5052,273 @@ index 9457928..5ba547e 100644
  
  	QAngle angles = GetLocalAngles();
  	angles[PITCH] = 0;
-@@ -1080,10 +1109,72 @@ bool CHL2MP_Player::ClientCommand( const CCommand &args )
+ 	SetLocalAngles( angles );
++
++	UpdateVRHandPhysics();
++	UpdateVRWallClimb( clamp( gpGlobals->frametime, 0.004f, 0.1f ) );
++	UpdateSafeCheckpoint();
++}
++
++static bool IsHostileNPCForPlayer( CBaseEntity *pEnt, CHL2MP_Player *pPlayer )
++{
++	if ( !pEnt || !pEnt->IsNPC() || !pEnt->IsAlive() )
++		return false;
++
++	CBaseCombatCharacter *pBCC = pEnt->MyCombatCharacterPointer();
++	if ( !pBCC )
++		return false;
++
++	Disposition_t disp = pBCC->IRelationType( pPlayer );
++	if ( disp == D_HT )
++		return true;
++
++	// Scripted Metrocop/Combine ambush NPCs (e.g. d1_trainstation_04) can briefly stay neutral
++	// before spotting the player; treat hostile classes as threats unless explicitly friendly.
++	Class_T cls = pEnt->Classify();
++	if ( cls == CLASS_METROPOLICE || cls == CLASS_COMBINE || cls == CLASS_COMBINE_GUNSHIP ||
++		 cls == CLASS_MANHACK || cls == CLASS_STALKER || cls == CLASS_ZOMBIE ||
++		 cls == CLASS_HEADCRAB || cls == CLASS_ANTLION || cls == CLASS_BARNACLE )
++	{
++		return ( disp != D_LI );
++	}
++
++	return false;
++}
++
++static bool HasSafeFloorAround( const Vector &vecPos )
++{
++	// All 4 hull corners must have solid brush floor within 24 units below feet so we never
++	// save or respawn right on the edge of a roof, ledge, or broken bridge.
++	static const float kCornerOffsets[4][2] = {
++		{  14.0f,  14.0f },
++		{ -14.0f,  14.0f },
++		{  14.0f, -14.0f },
++		{ -14.0f, -14.0f }
++	};
++
++	for ( int i = 0; i < 4; ++i )
++	{
++		Vector vecStart( vecPos.x + kCornerOffsets[i][0], vecPos.y + kCornerOffsets[i][1], vecPos.z + 10.0f );
++		Vector vecEnd( vecStart.x, vecStart.y, vecPos.z - 24.0f );
++		trace_t tr;
++		UTIL_TraceLine( vecStart, vecEnd, MASK_PLAYERSOLID_BRUSHONLY, NULL, COLLISION_GROUP_NONE, &tr );
++		if ( tr.startsolid || tr.fraction >= 1.0f )
++			return false;
++	}
++	return true;
++}
++
++static bool IsCheckpointSpotClear( const Vector &vecPos, CHL2MP_Player *pPlayer, float flEnemyRadius )
++{
++	trace_t tr;
++	UTIL_TraceHull( vecPos, vecPos + Vector( 0.0f, 0.0f, 2.0f ), VEC_HULL_MIN, VEC_HULL_MAX,
++		MASK_PLAYERSOLID, pPlayer, COLLISION_GROUP_PLAYER_MOVEMENT, &tr );
++	if ( tr.startsolid || tr.allsolid )
++		return false;
++
++	if ( !HasSafeFloorAround( vecPos ) )
++		return false;
++
++	if ( flEnemyRadius > 0.0f )
++	{
++		CBaseEntity *pEnt = NULL;
++		for ( CEntitySphereQuery sphere( vecPos, flEnemyRadius ); ( pEnt = sphere.GetCurrentEntity() ) != NULL; sphere.NextEntity() )
++		{
++			if ( IsHostileNPCForPlayer( pEnt, pPlayer ) )
++				return false;
++		}
++	}
++
++	return true;
++}
++
++void CHL2MP_Player::UpdateSafeCheckpoint( void )
++{
++	if ( !hl2vr_coop_checkpoints.GetBool() )
++		return;
++
++	const char *pszMap = STRING( gpGlobals->mapname );
++	if ( !IsHL2CampaignMap( pszMap ) )
++		return;
++
++	if ( gpGlobals->curtime < m_flNextCheckpointSampleTime )
++		return;
++	m_flNextCheckpointSampleTime = gpGlobals->curtime + 1.0f;
++
++	if ( !IsAlive() || IsObserver() || GetVehicle() )
++		return;
++	if ( !( GetFlags() & FL_ONGROUND ) || ( GetFlags() & FL_DUCKING ) || GetWaterLevel() > 0 )
++		return;
++	if ( gpGlobals->curtime - m_flLastDamageTime < 1.5f )
++		return;
++
++	// Never save on moving elevators, physics props, or breaking planks
++	CBaseEntity *pGround = GetGroundEntity();
++	if ( !pGround || ( !pGround->IsWorld() && pGround->GetMoveType() != MOVETYPE_NONE ) )
++		return;
++
++	const Vector vecPos = GetAbsOrigin() + Vector( 0.0f, 0.0f, 2.0f );
++	if ( !HasSafeFloorAround( vecPos ) )
++		return;
++
++	// Skip if an enemy is right next to the player
++	CBaseEntity *pEnt = NULL;
++	for ( CEntitySphereQuery sphere( vecPos, 128.0f ); ( pEnt = sphere.GetCurrentEntity() ) != NULL; sphere.NextEntity() )
++	{
++		if ( IsHostileNPCForPlayer( pEnt, this ) )
++			return;
++	}
++
++	// Only push a new history slot when the player has moved at least 48 units from the latest slot,
++	// so standing still doesn't wipe earlier fallback checkpoints.
++	int nLatest = ( m_nSafeCheckpointHead + kSafeCheckpointHistory - 1 ) % kSafeCheckpointHistory;
++	if ( m_SafeCheckpoints[nLatest].bValid &&
++		 m_SafeCheckpoints[nLatest].vecOrigin.DistToSqr( vecPos ) < ( 48.0f * 48.0f ) )
++	{
++		m_SafeCheckpoints[nLatest].angView = QAngle( 0.0f, AngleNormalize( EyeAngles().y ), 0.0f );
++		return;
++	}
++
++	m_SafeCheckpoints[m_nSafeCheckpointHead].vecOrigin = vecPos;
++	m_SafeCheckpoints[m_nSafeCheckpointHead].angView = QAngle( 0.0f, AngleNormalize( EyeAngles().y ), 0.0f );
++	m_SafeCheckpoints[m_nSafeCheckpointHead].bValid = true;
++	m_nSafeCheckpointHead = ( m_nSafeCheckpointHead + 1 ) % kSafeCheckpointHistory;
++}
++
++bool CHL2MP_Player::TrySpawnAtSafeCheckpoint( void )
++{
++	m_bRespawningAfterDeath = false;
++
++	if ( !hl2vr_coop_checkpoints.GetBool() )
++		return false;
++
++	const char *pszMap = STRING( gpGlobals->mapname );
++	if ( !IsHL2CampaignMap( pszMap ) )
++		return false;
++
++	// Brief spawn grace against NPC attacks on campaign maps so respawns can't be insta-killed
++	m_flSpawnProtectUntil = gpGlobals->curtime + 3.0f;
++
++	// Priority 1 (Co-op): spawn near a live grounded teammate if one is in a safe spot
++	for ( int i = 1; i <= gpGlobals->maxClients; ++i )
++	{
++		CHL2MP_Player *pMate = ToHL2MPPlayer( UTIL_PlayerByIndex( i ) );
++		if ( !pMate || pMate == this || !pMate->IsAlive() || pMate->IsObserver() || pMate->GetVehicle() )
++			continue;
++		if ( !( pMate->GetFlags() & FL_ONGROUND ) || pMate->GetWaterLevel() > 0 )
++			continue;
++
++		Vector vecFwd, vecRight;
++		QAngle angMate( 0.0f, AngleNormalize( pMate->EyeAngles().y ), 0.0f );
++		AngleVectors( angMate, &vecFwd, &vecRight, NULL );
++		vecFwd.z = 0.0f;
++		vecRight.z = 0.0f;
++		VectorNormalize( vecFwd );
++		VectorNormalize( vecRight );
++
++		const Vector vecBase = pMate->GetAbsOrigin() + Vector( 0.0f, 0.0f, 2.0f );
++		const Vector candidates[4] = {
++			vecBase - vecFwd * 44.0f,
++			vecBase + vecRight * 44.0f,
++			vecBase - vecRight * 44.0f,
++			vecBase
++		};
++
++		for ( int c = 0; c < 4; ++c )
++		{
++			if ( IsCheckpointSpotClear( candidates[c], this, 140.0f ) )
++			{
++				Vector vecPos = candidates[c];
++				Teleport( &vecPos, &angMate, &vec3_origin );
++				SnapEyeAngles( angMate );
++				return true;
++			}
++		}
++	}
++
++	// Priority 2: newest-to-oldest saved safe ground checkpoint (strict enemy radius first, then relaxed)
++	static const float kSearchRadii[2] = { 180.0f, 96.0f };
++	for ( int pass = 0; pass < 2; ++pass )
++	{
++		for ( int step = 1; step <= kSafeCheckpointHistory; ++step )
++		{
++			int idx = ( m_nSafeCheckpointHead + kSafeCheckpointHistory - step ) % kSafeCheckpointHistory;
++			if ( !m_SafeCheckpoints[idx].bValid )
++				continue;
++
++			if ( IsCheckpointSpotClear( m_SafeCheckpoints[idx].vecOrigin, this, kSearchRadii[pass] ) )
++			{
++				Vector vecPos = m_SafeCheckpoints[idx].vecOrigin;
++				QAngle angView = m_SafeCheckpoints[idx].angView;
++				Teleport( &vecPos, &angView, &vec3_origin );
++				SnapEyeAngles( angView );
++				return true;
++			}
++		}
++	}
++
++	return false;
+ }
+ 
+ void CHL2MP_Player::PlayerDeathThink()
+@@ -952,6 +2275,31 @@ bool CHL2MP_Player::BumpWeapon( CBaseCombatWeapon *pWeapon )
+ 	pWeapon->CheckRespawn();
+ 	Weapon_Equip( pWeapon );
+ 
++	const char *pszMap = STRING( gpGlobals->mapname );
++	if ( hl2vr_coop_campaign_weapons.GetBool() && IsHL2CampaignMap( pszMap ) )
++	{
++		const char *pszWpnName = pWeapon->GetClassname();
++		if ( pszWpnName && pszWpnName[0] )
++		{
++			EnsureCampaignMapProgressInitialized( pszMap );
++			bool bWasNew = !s_CoopMapProgress.teamLoadout.HasWeapon( pszWpnName );
++			s_CoopMapProgress.teamLoadout.AddWeapon( pszWpnName );
++
++			// Share first-time campaign weapon pickups (crowbar, gravity gun, etc.) with live teammates in co-op.
++			if ( bWasNew && gpGlobals->maxClients > 1 && IsCoopShareableWeapon( pszWpnName ) )
++			{
++				for ( int i = 1; i <= gpGlobals->maxClients; ++i )
++				{
++					CBasePlayer *pOther = UTIL_PlayerByIndex( i );
++					if ( pOther && pOther != this && pOther->IsAlive() && !pOther->Weapon_OwnsThisType( pszWpnName ) )
++					{
++						pOther->GiveNamedItem( pszWpnName );
++					}
++				}
++			}
++		}
++	}
++
+ 	return true;
+ }
+ 
+@@ -1080,10 +2428,104 @@ bool CHL2MP_Player::ClientCommand( const CCommand &args )
  	{
  		return true;
  	}
++	else if ( FStrEq( args[0], "hl2vr_setmodel" ) )
++	{
++		if ( args.ArgC() >= 2 )
++		{
++			const char *pszReqModel = args[1];
++			if ( ValidatePlayerModel( pszReqModel ) && modelinfo->GetModelIndex( pszReqModel ) != -1 )
++			{
++				if ( gpGlobals->curtime >= m_flNextModelChangeTime || ( m_flNextModelChangeTime - gpGlobals->curtime ) > 0.35f )
++				{
++					m_iModelType = Q_stristr( pszReqModel, "models/human" ) ? TEAM_REBELS : TEAM_COMBINE;
++					SetModel( pszReqModel );
++					SetupPlayerSoundsByModel( pszReqModel );
++					m_flNextModelChangeTime = gpGlobals->curtime + 0.25f;
++
++					char szCmd[256];
++					Q_snprintf( szCmd, sizeof( szCmd ), "cl_playermodel \"%s\"\n", pszReqModel );
++					engine->ClientCommand( edict(), szCmd );
++				}
++			}
++		}
++		return true;
++	}
 +	else if ( FStrEq( args[0], HL2VR_NET_POSE_CMD ) )
 +	{
 +		// Always allow deactivation (vr=0) immediately; rate-limit active pose updates to prevent spam.
@@ -2195,6 +5337,7 @@ index 9457928..5ba547e 100644
 +		{
 +			m_flLastVRPoseCmdTime = gpGlobals->curtime;
 +			m_bVRMode = pose.bVRMode;
++			m_nVRGripMask = pose.bVRMode ? pose.nGripMask : 0;
 +			if ( pose.bVRMode )
 +			{
 +				m_vecVRHeadOffset = pose.vecHeadOffset;
@@ -2217,9 +5360,18 @@ index 9457928..5ba547e 100644
  	return BaseClass::ClientCommand( args );
  }
  
++Vector CHL2MP_Player::EyePosition( void )
++{
++	if ( IsVRMode() && !GetVehicle() && m_vecVRHeadOffset.Get().LengthSqr() > 0.01f )
++	{
++		return GetAbsOrigin() + m_vecVRHeadOffset.Get();
++	}
++	return BaseClass::EyePosition();
++}
++
 +Vector CHL2MP_Player::Weapon_ShootPosition( void )
 +{
-+	if ( !IsVRMode() )
++	if ( !IsVRMode() || GetVehicle() )
 +		return BaseClass::Weapon_ShootPosition();
 +
 +	Vector vecEye = EyePosition();
@@ -2246,17 +5398,85 @@ index 9457928..5ba547e 100644
  void CHL2MP_Player::CheatImpulseCommands( int iImpulse )
  {
  	switch ( iImpulse )
+@@ -1298,6 +2740,8 @@ void CHL2MP_Player::DetonateTripmines( void )
+ 
+ void CHL2MP_Player::Event_Killed( const CTakeDamageInfo &info )
+ {
++	DestroyVRHandPhysics();
++
+ 	//update damage info with our accumulated physics force
+ 	CTakeDamageInfo subinfo = info;
+ 	subinfo.SetDamageForce( m_vecTotalBulletForce );
+@@ -1337,6 +2781,7 @@ void CHL2MP_Player::Event_Killed( const CTakeDamageInfo &info )
+ 	FlashlightTurnOff();
+ 
+ 	m_lifeState = LIFE_DEAD;
++	m_bRespawningAfterDeath = true;
+ 
+ 	RemoveEffects( EF_NODRAW );	// still draw player body
+ 	StopZooming();
+@@ -1348,11 +2793,28 @@ int CHL2MP_Player::OnTakeDamage( const CTakeDamageInfo &inputInfo )
+ 	if ( gpGlobals->curtime < m_flSlamProtectTime &&  (inputInfo.GetDamageType() == DMG_BLAST ) )
+ 		return 0;
+ 
++	// Campaign respawn grace period: ignore NPC/player damage briefly, never block pit/fall/crush kills.
++	if ( gpGlobals->curtime < m_flSpawnProtectUntil )
++	{
++		CBaseEntity *pAttacker = inputInfo.GetAttacker();
++		const int nDmgType = inputInfo.GetDamageType();
++		const bool bIsEnvKill = ( nDmgType & ( DMG_FALL | DMG_DROWN | DMG_CRUSH ) ) != 0;
++		if ( !bIsEnvKill && pAttacker && ( pAttacker->IsNPC() || pAttacker->IsPlayer() ) )
++		{
++			return 0;
++		}
++	}
++
+ 	m_vecTotalBulletForce += inputInfo.GetDamageForce();
+ 	
+ 	gamestats->Event_PlayerDamage( this, inputInfo );
+ 
+-	return BaseClass::OnTakeDamage( inputInfo );
++	int nRet = BaseClass::OnTakeDamage( inputInfo );
++	if ( nRet > 0 )
++	{
++		m_flLastDamageTime = gpGlobals->curtime;
++	}
++	return nRet;
+ }
+ 
+ void CHL2MP_Player::DeathSound( const CTakeDamageInfo &info )
+@@ -1459,7 +2921,18 @@ CBaseEntity* CHL2MP_Player::EntSelectSpawnPoint( void )
+ 
+ 	if ( !pSpot  )
+ 	{
+-		pSpot = gEntList.FindEntityByClassname( pSpot, "info_player_start" );
++		// Campaign maps also contain developer test starts away from the entrance.
++		CBaseEntity *start = NULL;
++		while ( ( start = gEntList.FindEntityByClassname( start, "info_player_start" ) ) != NULL )
++		{
++			if ( !pSpot )
++				pSpot = start;
++			if ( start->HasSpawnFlags( 1 ) )
++			{
++				pSpot = start;
++				break;
++			}
++		}
+ 
+ 		if ( pSpot )
+ 			goto ReturnSpot;
 diff --git a/src/game/server/hl2mp/hl2mp_player.h b/src/game/server/hl2mp/hl2mp_player.h
-index 5fad238..03a864c 100644
+index 5fad238..2f7b583 100644
 --- a/src/game/server/hl2mp/hl2mp_player.h
 +++ b/src/game/server/hl2mp/hl2mp_player.h
-@@ -143,6 +143,16 @@ public:
+@@ -143,6 +143,26 @@ public:
  
  	bool IsThreatAimingTowardMe( CBaseEntity* threat, float cosTolerance = 0.8f ) const;
  	bool IsThreatFiringAtMe( CBaseEntity* threat ) const;
 +
 +	// HL2 Co-op VR multiplayer pose accessors
 +	bool IsVRMode( void ) const { return m_bVRMode.Get(); }
++	virtual Vector EyePosition( void ) OVERRIDE;
 +	virtual Vector Weapon_ShootPosition( void ) OVERRIDE;
 +	const Vector &GetVRHeadOffset( void ) const { return m_vecVRHeadOffset.Get(); }
 +	const QAngle &GetVRHeadAngles( void ) const { return m_angVRHeadAngles.Get(); }
@@ -2264,10 +5484,19 @@ index 5fad238..03a864c 100644
 +	const QAngle &GetVRLeftHandAng( void ) const { return m_angVRLeftHandAng.Get(); }
 +	const Vector &GetVRRightHandPos( void ) const { return m_vecVRRightHandPos.Get(); }
 +	const QAngle &GetVRRightHandAng( void ) const { return m_angVRRightHandAng.Get(); }
++	const Vector &GetVRHandVelocity( int nHand ) const { return m_vecVRHandVel[( nHand == 0 ) ? 0 : 1]; }
++	Vector GetVRHandThrowVelocity( int nHand ) const;
++	void UpdateVRHandPhysics( void );
++	void UpdateVRMeleeSwing( const Vector &vecHandWorld, const QAngle &angHand, float dt );
++	void UpdateVRWallClimb( float dt );
++	void ReleaseVRWallClimb( bool bApplyFling );
++	void DestroyVRHandPhysics( void );
++	void UpdateSafeCheckpoint( void );
++	bool TrySpawnAtSafeCheckpoint( void );
  private:
  
  	CNetworkQAngle( m_angEyeAngles );
-@@ -153,6 +163,17 @@ private:
+@@ -153,11 +173,62 @@ private:
  	CNetworkVar( int, m_iSpawnInterpCounter );
  	CNetworkVar( int, m_iPlayerSoundType );
  
@@ -2282,14 +5511,291 @@ index 5fad238..03a864c 100644
 +
 +	float m_flLastVRPoseCmdTime;
 +
++	// HL2 Co-op VR server-side physical hand colliders, throw velocity ring buffer & physical melee swing
++	static const int kVRHandVelHistCount = 8;
++	IPhysicsObject *m_pVRHandPhys[2];
++	Vector m_vecVRHandVel[2];
++	Vector m_vecVRHandVelHist[2][kVRHandVelHistCount];
++	int m_nVRHandVelHistHead[2];
++	Vector m_vecLastVRHandWorld[2];
++	bool m_bHasLastVRHandWorld[2];
++	Vector m_vecLastVRMeleeTip;
++	Vector m_vecLastVRMeleeHand;
++	Vector m_vecVRMeleeSwingDir;
++	float m_flVRMeleeSwingArc;
++	float m_flVRMeleePeakSpeed;
++	bool m_bHasLastVRMeleeTip;
++	float m_flNextVRMeleeSwingTime;
++
++	// HL2 Co-op VR physical wall/ledge climbing (L/R Grip grabs solid walls & pulls body up)
++	int m_nVRGripMask;
++	bool m_bVRClimbHeld[2];
++	Vector m_vecVRClimbLastHandLocal[2];
++	int m_nVRClimbActiveHand;
++	bool m_bVRClimbing;
++	Vector m_vecVRClimbVel;
++
  	float m_flNextModelChangeTime;
  	float m_flNextTeamChangeTime;
  
+ 	float m_flSlamProtectTime;	
+ 
++	// HL2 Co-op VR safe campaign respawn checkpoints & spawn protection
++	static const int kSafeCheckpointHistory = 6;
++	struct SafeCheckpoint_t
++	{
++		Vector vecOrigin;
++		QAngle angView;
++		bool bValid;
++	};
++	char m_szCheckpointMap[64];
++	SafeCheckpoint_t m_SafeCheckpoints[kSafeCheckpointHistory];
++	int m_nSafeCheckpointHead;
++	bool m_bRespawningAfterDeath;
++	float m_flNextCheckpointSampleTime;
++	float m_flLastDamageTime;
++	float m_flSpawnProtectUntil;
++
+ 	HL2MPPlayerState m_iPlayerState;
+ 	CHL2MPPlayerStateInfo *m_pCurStateInfo;
+ 
+@@ -178,4 +249,8 @@ inline CHL2MP_Player *ToHL2MPPlayer( CBaseEntity *pEntity )
+ 	return dynamic_cast<CHL2MP_Player*>( pEntity );
+ }
+ 
++// HL2 Co-op VR campaign weapon/suit progression & level-transition loadout preservation
++void HL2Coop_SaveTransitionLoadout( const char *pszNextMap );
++void HL2Coop_OnSuitPickedUp( CBasePlayer *pPicker );
++
+ #endif //HL2MP_PLAYER_H
+diff --git a/src/game/server/item_world.cpp b/src/game/server/item_world.cpp
+index ec1a63d..6183518 100644
+--- a/src/game/server/item_world.cpp
++++ b/src/game/server/item_world.cpp
+@@ -25,6 +25,10 @@
+ #include "tf_obj_teleporter.h"
+ #endif
+ 
++#ifdef HL2MP
++#include "hl2mp/hl2mp_player.h"
++#endif
++
+ // memdbgon must be the last include file in a .cpp file!!!
+ #include "tier0/memdbgon.h"
+ 
+@@ -456,8 +460,23 @@ void CItem::ItemTouch( CBaseEntity *pOther )
+ 		return;
+ 	}
+ 
++#ifdef HL2MP
++	// Consume a scripted suit once so its map outputs run even if a player
++	// already wears HEV, without making ordinary redundant suit pickups respawn.
++	const bool isSuitItem = FClassnameIs( this, "item_suit" );
++	const bool scriptedSuit = isSuitItem && m_OnPlayerTouch.NumberOfElements() > 0;
++	if ( scriptedSuit )
++		AddSpawnFlags( SF_NORESPAWN );
++	if ( MyTouch( pPlayer ) || ( scriptedSuit && pPlayer->IsSuitEquipped() ) )
++	{
++		if ( isSuitItem )
++		{
++			HL2Coop_OnSuitPickedUp( pPlayer );
++		}
++#else
+ 	if ( MyTouch( pPlayer ) )
+ 	{
++#endif
+ 		m_OnPlayerTouch.FireOutput(pOther, this);
+ 
+ #if TF_DLL
+diff --git a/src/game/server/physics.cpp b/src/game/server/physics.cpp
+index 279fd50..3c297e0 100644
+--- a/src/game/server/physics.cpp
++++ b/src/game/server/physics.cpp
+@@ -467,12 +467,55 @@ int CCollisionEvent::ShouldCollide_2( IPhysicsObject *pObj0, IPhysicsObject *pOb
+ 	CBaseEntity *pEntity0 = static_cast<CBaseEntity *>(pGameData0);
+ 	CBaseEntity *pEntity1 = static_cast<CBaseEntity *>(pGameData1);
+ 
++	// HL2 Co-op VR: physical hand colliders (pGameData == NULL, gameIndex == 0x7F56)
++	// collide only with moveable world props/ragdolls, never with walls, players, NPCs,
++	// triggers, held objects, or each other.
++	const unsigned short kVRHandPhysGameIndex = 0x7F56;
++	const bool bVRHand0 = ( !pEntity0 && pObj0 && pObj0->GetGameIndex() == kVRHandPhysGameIndex );
++	const bool bVRHand1 = ( !pEntity1 && pObj1 && pObj1->GetGameIndex() == kVRHandPhysGameIndex );
++	if ( bVRHand0 || bVRHand1 )
++	{
++		if ( bVRHand0 && bVRHand1 )
++			return 0;
++
++		IPhysicsObject *pOtherObj = bVRHand0 ? pObj1 : pObj0;
++		CBaseEntity *pOtherEnt = bVRHand0 ? pEntity1 : pEntity0;
++		if ( !pOtherObj || !pOtherEnt )
++			return 0;
++
++		if ( !pOtherObj->IsMoveable() || pOtherObj->IsTrigger() )
++			return 0;
++
++		if ( pOtherEnt->IsPlayer() || pOtherEnt->MyNPCPointer() || pOtherEnt->IsWorld() )
++			return 0;
++
++		if ( pOtherObj->GetGameFlags() & FVPHYSICS_PLAYER_HELD )
++			return 0;
++
++		return 1;
++	}
++
+ 	if ( !pEntity0 || !pEntity1 )
+ 		return 1;
+ 
+ 	unsigned short gameFlags0 = pObj0->GetGameFlags();
+ 	unsigned short gameFlags1 = pObj1->GetGameFlags();
+ 
++	// HL2 Co-op VR: allow a VR player to bring a hand-held prop close to their chest/face
++	// without colliding with their own player physics shadow collider.
++	if ( ( gameFlags0 & FVPHYSICS_PLAYER_HELD ) && pEntity1->IsPlayer() )
++	{
++		CBasePlayer *pPlr = ToBasePlayer( pEntity1 );
++		if ( pPlr && pPlr->GetUseEntity() != NULL )
++			return 0;
++	}
++	if ( ( gameFlags1 & FVPHYSICS_PLAYER_HELD ) && pEntity0->IsPlayer() )
++	{
++		CBasePlayer *pPlr = ToBasePlayer( pEntity0 );
++		if ( pPlr && pPlr->GetUseEntity() != NULL )
++			return 0;
++	}
++
+ 	if ( pEntity0 == pEntity1 )
+ 	{
+ 		// allow all-or-nothing per-entity disable
+@@ -663,16 +706,16 @@ bool CCollisionEvent::ShouldFreezeObject( IPhysicsObject *pObject )
+ 	// that it doesn't falsely block the object when it's simply been temporarily frozen
+ 	// for performance reasons
+ 	CBaseEntity *pEntity = static_cast<CBaseEntity *>(pObject->GetGameData());
+-	if ( pEntity )
+-	{
+-		if (pEntity->GetMoveType() == MOVETYPE_PUSH )
+-			return false;
+-		
+-		// don't limit vehicle collisions either, limit can make breaking through a pile of breakable
+-		// props very hitchy
+-		if (pEntity->GetServerVehicle() && !(pObject->GetCallbackFlags() & CALLBACK_IS_VEHICLE_WHEEL))
+-			return false;
+-	}
++	if ( !pEntity )
++		return false;
++
++	if ( pEntity->GetMoveType() == MOVETYPE_PUSH )
++		return false;
++	
++	// don't limit vehicle collisions either, limit can make breaking through a pile of breakable
++	// props very hitchy
++	if ( pEntity->GetServerVehicle() && !(pObject->GetCallbackFlags() & CALLBACK_IS_VEHICLE_WHEEL) )
++		return false;
+ 
+ 	// if we're freezing a debris object, then it's probably due to some kind of solver issue
+ 	// usually this is a large object resting on the debris object in question which is not
+@@ -689,6 +732,8 @@ bool CCollisionEvent::ShouldFreezeObject( IPhysicsObject *pObject )
+ 		if ( FindMaxContact( pObject, pObject->GetMass() * 10, &pOtherObject, &contactPos, &force ) )
+ 		{
+ 			CBaseEntity *pOther = static_cast<CBaseEntity *>(pOtherObject->GetGameData());
++			if ( !pOther )
++				return true;
+ 			// this object can take damage, crush it
+ 			if ( pEntity->m_takedamage > DAMAGE_EVENTS_ONLY )
+ 			{
+@@ -724,7 +769,10 @@ bool CCollisionEvent::ShouldFreezeContacts( IPhysicsObject **pObjectList, int ob
+ 		for ( int i = 0; i < objectCount; i++ )
+ 		{
+ 			CBaseEntity *pEntity = static_cast<CBaseEntity *>(pObjectList[i]->GetGameData());
+-			pEntity->m_debugOverlays |= OVERLAY_ABSBOX_BIT | OVERLAY_PIVOT_BIT;
++			if ( pEntity )
++			{
++				pEntity->m_debugOverlays |= OVERLAY_ABSBOX_BIT | OVERLAY_PIVOT_BIT;
++			}
+ 		}
+ #endif
+ 	}
+@@ -972,6 +1020,10 @@ int CCollisionEvent::ShouldSolvePenetration( IPhysicsObject *pObj0, IPhysicsObje
+ 	CBaseEntity *pEntity0 = static_cast<CBaseEntity *>(pGameData0);
+ 	CBaseEntity *pEntity1 = static_cast<CBaseEntity *>(pGameData1);
+ 
++	// HL2 Co-op VR hand colliders have pGameData == NULL; let Havok resolve normally without entity callbacks
++	if ( !pEntity0 || !pEntity1 )
++		return true;
++
+ 	// this can get called as entities are being constructed on the other side of a game load or level transition
+ 	// Some entities may not be fully constructed, so don't call into their code until the level is running
+ 	if ( g_PhysicsHook.m_bPaused )
+@@ -2871,8 +2923,11 @@ void DebugDrawContactPoints(IPhysicsObject *pPhysics)
+ 		NDebugOverlay::Line( pt, pt - normal * 20, 0, 255, 0, false, 0 );
+ 		IPhysicsObject *pOther = pSnapshot->GetObject(1);
+ 		CBaseEntity *pEntity0 = static_cast<CBaseEntity *>(pOther->GetGameData());
+-		CFmtStr str("%s (%s): %s [%0.2f]", pEntity0->GetClassname(), STRING(pEntity0->GetModelName()), pEntity0->GetDebugName(), pSnapshot->GetFrictionCoefficient() );
+-		NDebugOverlay::Text( pt, str.Access(), false, 0 );
++		if ( pEntity0 )
++		{
++			CFmtStr str("%s (%s): %s [%0.2f]", pEntity0->GetClassname(), STRING(pEntity0->GetModelName()), pEntity0->GetDebugName(), pSnapshot->GetFrictionCoefficient() );
++			NDebugOverlay::Text( pt, str.Access(), false, 0 );
++		}
+ 		pSnapshot->NextFrictionData();
+ 	}
+ 	pSnapshot->DeleteAllMarkedContacts( true );
 diff --git a/src/game/server/sceneentity.cpp b/src/game/server/sceneentity.cpp
-index f5c037e..715aab3 100644
+index f5c037e..ccbd82f 100644
 --- a/src/game/server/sceneentity.cpp
 +++ b/src/game/server/sceneentity.cpp
-@@ -3852,6 +3852,37 @@ private:
+@@ -1780,6 +1780,50 @@ void CSceneEntity::DispatchStartSpeak( CChoreoScene *scene, CBaseFlex *actor, CC
+ 		es.m_bEmitCloseCaption = false;
+ 
+ 		int c = filter.GetRecipientCount();
++#ifdef HL2MP
++		if ( c == 0 )
++		{
++			// Even when no player is directly in the actor's PAS (e.g. Dr. Kleiner on
++			// Barney's security monitor in d1_trainstation_01, Eli/Mossman in d1_trainstation_05),
++			// still emit with an empty filter so nearby env_microphone entities relay speech to
++			// monitor speakers, and still attach the scene event so the actor lip-syncs on screen.
++			CBasePlayer *pRefPlayer = NULL;
++			for ( int p = 1; p <= gpGlobals->maxClients; ++p )
++			{
++				pRefPlayer = UTIL_PlayerByIndex( p );
++				if ( pRefPlayer )
++					break;
++			}
++
++			char soundname[ 512 ];
++			bool bGotSound = false;
++			if ( pRefPlayer )
++			{
++				bGotSound = GetSoundNameForPlayer( event, pRefPlayer, soundname, sizeof( soundname ), actor );
++			}
++			else if ( event->GetParameters() && event->GetParameters()[0] )
++			{
++				Q_strncpy( soundname, event->GetParameters(), sizeof( soundname ) );
++				bGotSound = true;
++			}
++
++			if ( bGotSound && soundname[0] )
++			{
++				CRecipientFilter emptyFilter;
++				es.m_pSoundName = soundname;
++				if ( m_fPitch != 1.0f )
++				{
++					if ( es.m_nPitch )
++						es.m_nPitch = static_cast<float>( es.m_nPitch ) * m_fPitch;
++					else
++						es.m_nPitch = 100.0f * m_fPitch;
++					es.m_nFlags |= SND_CHANGE_PITCH;
++				}
++				EmitSound( emptyFilter, actor->entindex(), es );
++				actor->AddSceneEvent( scene, event );
++			}
++		}
++#endif
+ 		for ( int i = 0; i < c; ++i )
+ 		{
+ 			int playerindex = filter.GetRecipientIndex( i );
+@@ -3852,6 +3896,37 @@ private:
  };
  
  //-----------------------------------------------------------------------------
@@ -2327,7 +5833,7 @@ index f5c037e..715aab3 100644
  // Purpose: Search for an actor by name, make sure it can do face poses
  // Input  : *name - 
  // Output : CBaseFlex
-@@ -3862,7 +3893,11 @@ CBaseEntity *CSceneEntity::FindNamedEntity( const char *name, CBaseEntity *pActo
+@@ -3862,7 +3937,11 @@ CBaseEntity *CSceneEntity::FindNamedEntity( const char *name, CBaseEntity *pActo
  
  	if ( !stricmp( name, "Player" ) || !stricmp( name, "!player" ))
  	{
@@ -2339,7 +5845,7 @@ index f5c037e..715aab3 100644
  	}
  	else if ( !stricmp( name, "!target1" ) )
  	{
-@@ -3989,7 +4024,11 @@ CBaseEntity *CSceneEntity::FindNamedEntityClosest( const char *name, CBaseEntity
+@@ -3989,7 +4068,11 @@ CBaseEntity *CSceneEntity::FindNamedEntityClosest( const char *name, CBaseEntity
  	} 
  	else if ( !stricmp( name, "Player" ) || !stricmp( name, "!player" ))
  	{
@@ -2352,10 +5858,34 @@ index f5c037e..715aab3 100644
  	}
  	else if ( !stricmp( name, "!target1" ) )
 diff --git a/src/game/server/server_hl2mp.vpc b/src/game/server/server_hl2mp.vpc
-index 8427634..7b200af 100644
+index 8427634..26a4f6c 100644
 --- a/src/game/server/server_hl2mp.vpc
 +++ b/src/game/server/server_hl2mp.vpc
-@@ -319,6 +319,8 @@ $Project "Server (HL2MP)"
+@@ -150,6 +150,7 @@ $Project "Server (HL2MP)"
+ 			$File	"hl2\antlion_maker.h"
+ 			$File	"hl2\ar2_explosion.cpp"
+ 			$File	"hl2\ar2_explosion.h"
++			$File	"logic_achievement.cpp"
+ 			$File	"basebludgeonweapon.cpp"
+ 			$File	"basebludgeonweapon.h"
+ 			$File	"hl2\basehlcombatweapon.cpp"
+@@ -256,6 +257,7 @@ $Project "Server (HL2MP)"
+ 			$File	"hl2\npc_playercompanion.cpp"
+ 			$File	"hl2\npc_playercompanion.h"
+ 			$File	"hl2\npc_PoisonZombie.cpp"
++			$File	"hl2\npc_fastzombie.cpp"
+ 			$File	"hl2\npc_rollermine.cpp"
+ 			$File	"hl2\npc_rollermine.h"
+ 			$File	"hl2\npc_scanner.cpp"
+@@ -282,6 +284,7 @@ $Project "Server (HL2MP)"
+ 			$File	"hl2\script_intro.h"
+ 			$File	"$SRCDIR\game\shared\script_intro_shared.cpp"
+ 			$File	"hl2\vehicle_airboat.cpp"
++			$File	"hl2\vehicle_jeep.cpp"
+ 			$File	"hl2\vehicle_apc.h"
+ 			$File	"hl2\vehicle_crane.cpp"
+ 			$File	"hl2\vehicle_crane.h"
+@@ -319,6 +322,8 @@ $Project "Server (HL2MP)"
  			$File	"$SRCDIR\game\shared\hl2mp\hl2mp_gamerules.h"
  			$File	"hl2mp\hl2mp_player.cpp"
  			$File	"hl2mp\hl2mp_player.h"
@@ -2365,21 +5895,80 @@ index 8427634..7b200af 100644
  			$File	"$SRCDIR\game\shared\hl2mp\hl2mp_player_shared.h"
  			$File	"$SRCDIR\game\shared\hl2mp\hl2mp_weapon_parse.cpp"
 diff --git a/src/game/server/triggers.cpp b/src/game/server/triggers.cpp
-index bc50b00..64afb26 100644
+index bc50b00..f4ae399 100644
 --- a/src/game/server/triggers.cpp
 +++ b/src/game/server/triggers.cpp
-@@ -94,6 +94,10 @@ void Cmd_ShowtriggersToggle_f( const CCommand &args )
+@@ -33,6 +33,7 @@
+ #include "ai_behavior_follow.h"
+ #include "ai_behavior_lead.h"
+ #include "gameinterface.h"
++#include "filesystem.h"
+ #include "ilagcompensationmanager.h"
+ 
+ #ifdef HL2_DLL
+@@ -94,6 +95,11 @@ void Cmd_ShowtriggersToggle_f( const CCommand &args )
  
  static ConCommand showtriggers_toggle( "showtriggers_toggle", Cmd_ShowtriggersToggle_f, "Toggle show triggers", FCVAR_CHEAT );
  
 +#ifdef HL2MP
++#include "hl2mp/hl2mp_player.h"
 +static ConVar hl2vr_coop_changelevel( "hl2vr_coop_changelevel", "1", FCVAR_ARCHIVE | FCVAR_GAMEDLL, "Allow trigger_changelevel map transitions on HL2 campaign maps in HL2 Co-op VR." );
 +#endif
 +
  // Global Savedata for base trigger
  BEGIN_DATADESC( CBaseTrigger )
  
-@@ -1611,54 +1615,94 @@ void CChangeLevel::ChangeLevelNow( CBaseEntity *pActivator )
+@@ -1604,6 +1610,49 @@ void CChangeLevel::WarnAboutActiveLead( void )
+ 	}
+ }
+ 
++#if defined( HL2MP ) && defined( LINUX ) && defined( __x86_64__ )
++// These two stock maps both have 1646 brushes but 0 vs 54 displacements.
++// On Linux x64 the first displacement trace after a direct transition can
++// dereference a null counter array. Force a different collision world in
++// between. Keep the real destination in the campaign loadout and use
++// changelevel for both legs so remote players stay connected.
++class CTrainStationTransition : public CAutoGameSystem
++{
++public:
++	CTrainStationTransition() : CAutoGameSystem( "TrainStationTransition" ), m_bPending( false ) {}
++
++	bool IsTransition( const char *next ) const
++	{
++		return !Q_stricmp( STRING( gpGlobals->mapname ), "d1_trainstation_04" ) &&
++			 !Q_stricmp( next, "d1_trainstation_05" );
++	}
++
++	void Begin()
++	{
++		m_bPending = true;
++		Msg( "[HL2VR] Transition to d1_trainstation_05 via background01\n" );
++		engine->ChangeLevel( "background01", NULL );
++	}
++
++	void LevelInitPostEntity() OVERRIDE
++	{
++		if ( !m_bPending )
++			return;
++		m_bPending = false;
++		if ( !Q_stricmp( STRING( gpGlobals->mapname ), "background01" ) )
++		{
++			// Queue the second leg outside the engine's level initialization.
++			Msg( "[HL2VR] Continuing to d1_trainstation_05\n" );
++			engine->ServerCommand( "changelevel d1_trainstation_05\n" );
++		}
++	}
++
++private:
++	bool m_bPending;
++};
++static CTrainStationTransition s_TrainStationTransition;
++#endif
++
+ void CChangeLevel::ChangeLevelNow( CBaseEntity *pActivator )
+ {
+ 	CBaseEntity	*pLandmark;
+@@ -1611,54 +1660,103 @@ void CChangeLevel::ChangeLevelNow( CBaseEntity *pActivator )
  
  	Assert(!FStrEq(m_szMapName, ""));
  
@@ -2499,11 +6088,20 @@ index bc50b00..64afb26 100644
 +		}
 +	}
 +
++#if defined( HL2MP ) && defined( LINUX ) && defined( __x86_64__ )
++	const bool viaBackground = bCoopChangelevel && s_TrainStationTransition.IsTransition( m_szMapName );
++	if ( viaBackground && !g_pFullFileSystem->FileExists( "maps/background01.bsp", "GAME" ) )
++	{
++		Warning( "[HL2VR] Missing maps/background01.bsp. Verify the Half-Life 2 installation before continuing.\n" );
++		return;
++	}
++#endif
++
 +	m_bTouched = true;
  
  	WarnAboutActiveLead();
  
-@@ -1684,7 +1728,11 @@ void CChangeLevel::ChangeLevelNow( CBaseEntity *pActivator )
+@@ -1684,7 +1782,41 @@ void CChangeLevel::ChangeLevelNow( CBaseEntity *pActivator )
  	// If we're debugging, don't actually change level
  	if ( g_debug_transitions.GetInt() == 0 )
  	{
@@ -2511,12 +6109,42 @@ index bc50b00..64afb26 100644
 +		// Source MP engine::ChangeLevel does not restore SP save-transition landmark deltas across
 +		// multiple clients; pass NULL landmark in MP/co-op so the next campaign map loads cleanly.
 +		const char *pszLandmark = ( bCoopChangelevel && gpGlobals->maxClients > 1 ) ? NULL : st_szNextSpot;
-+		Msg( "[HL2VR] ChangeLevel: %s (landmark=%s)\n", st_szNextMap, pszLandmark ? pszLandmark : "NULL" );
-+		engine->ChangeLevel( st_szNextMap, pszLandmark );
++#ifdef HL2MP
++		if ( bCoopChangelevel )
++		{
++			HL2Coop_SaveTransitionLoadout( st_szNextMap );
++		}
++#endif
++#if defined( HL2MP ) && defined( LINUX ) && defined( __x86_64__ )
++		if ( viaBackground )
++		{
++			s_TrainStationTransition.Begin();
++			return;
++		}
++#endif
++		int nConnectedPlayers = 0;
++		for ( int i = 1; i <= gpGlobals->maxClients; ++i )
++		{
++			CBasePlayer *pPlr = UTIL_PlayerByIndex( i );
++			if ( pPlr && pPlr->IsConnected() )
++				++nConnectedPlayers;
++		}
++
++		// Keep the existing solo map reload for other campaign transitions.
++		if ( bCoopChangelevel && nConnectedPlayers <= 1 )
++		{
++			Msg( "[HL2VR] Clean Map Transition: map %s\n", st_szNextMap );
++			engine->ServerCommand( UTIL_VarArgs( "map %s\n", st_szNextMap ) );
++		}
++		else
++		{
++			Msg( "[HL2VR] ChangeLevel: %s (landmark=%s)\n", st_szNextMap, pszLandmark ? pszLandmark : "NULL" );
++			engine->ChangeLevel( st_szNextMap, pszLandmark );
++		}
  	}
  	else
  	{
-@@ -1845,6 +1893,9 @@ static bool TestEntityTriggerIntersection_Accurate( CBaseEntity *pTrigger, CBase
+@@ -1845,6 +1977,9 @@ static bool TestEntityTriggerIntersection_Accurate( CBaseEntity *pTrigger, CBase
  
  int CChangeLevel::InTransitionVolume( CBaseEntity *pEntity, const char *pVolumeName )
  {
@@ -2526,6 +6154,270 @@ index bc50b00..64afb26 100644
  	CBaseEntity *pVolume;
  
  	if ( pEntity->ObjectCaps() & FCAP_FORCE_TRANSITION )
+@@ -2907,6 +3042,10 @@ private:
+ 	int   m_nPlayerButtons;
+ 	int m_nOldTakeDamage;
+ 
++	// HL2 Co-op VR: track additional coop players bound to map-triggered cameras (e.g. G-Man intro)
++	CUtlVector<EHANDLE> m_CoopExtraPlayers;
++	CUtlVector<int> m_CoopExtraOldTakeDamage;
++
+ private:
+ 	COutputEvent m_OnEndFollow;
+ };
+@@ -3046,9 +3185,32 @@ void CTriggerCamera::Enable( void )
+ {
+ 	m_state = USE_ON;
+ 
++	m_CoopExtraPlayers.RemoveAll();
++	m_CoopExtraOldTakeDamage.RemoveAll();
++
++	bool bAllCoopPlayers = false;
+ 	if ( !m_hPlayer || !m_hPlayer->IsPlayer() )
+ 	{
+ 		m_hPlayer = UTIL_GetLocalPlayer();
++		if ( !m_hPlayer && gpGlobals->maxClients > 1 )
++		{
++			bAllCoopPlayers = true;
++			for ( int i = 1; i <= gpGlobals->maxClients; ++i )
++			{
++				CBasePlayer *pPl = UTIL_PlayerByIndex( i );
++				if ( pPl && pPl->IsConnected() )
++				{
++					if ( !m_hPlayer )
++					{
++						m_hPlayer = pPl;
++					}
++					else
++					{
++						m_CoopExtraPlayers.AddToTail( pPl );
++					}
++				}
++			}
++		}
+ 	}
+ 
+ 	if ( !m_hPlayer )
+@@ -3205,6 +3367,35 @@ void CTriggerCamera::Enable( void )
+ 		pPlayer->GetActiveWeapon()->AddEffects( EF_NODRAW );
+ 	}
+ 
++	// Apply map-triggered cutscene camera to all additional co-op players too
++	if ( bAllCoopPlayers )
++	{
++		for ( int i = 0; i < m_CoopExtraPlayers.Count(); ++i )
++		{
++			CBasePlayer *pExtra = ToBasePlayer( m_CoopExtraPlayers[i].Get() );
++			if ( !pExtra )
++			{
++				m_CoopExtraOldTakeDamage.AddToTail( DAMAGE_YES );
++				continue;
++			}
++			m_CoopExtraOldTakeDamage.AddToTail( pExtra->m_takedamage );
++			pExtra->m_takedamage = DAMAGE_NO;
++			if ( HasSpawnFlags( SF_CAMERA_PLAYER_NOT_SOLID ) )
++			{
++				pExtra->AddSolidFlags( FSOLID_NOT_SOLID );
++			}
++			if ( HasSpawnFlags( SF_CAMERA_PLAYER_TAKECONTROL ) )
++			{
++				pExtra->EnableControl( FALSE );
++			}
++			pExtra->SetViewEntity( this );
++			if ( pExtra->GetActiveWeapon() )
++			{
++				pExtra->GetActiveWeapon()->AddEffects( EF_NODRAW );
++			}
++		}
++	}
++
+ 	// Only track if we have a target
+ 	if ( m_hTarget )
+ 	{
+@@ -3243,6 +3434,32 @@ void CTriggerCamera::Disable( void )
+ 		m_hPlayer->m_takedamage = m_nOldTakeDamage;
+ 	}
+ 
++	for ( int i = 0; i < m_CoopExtraPlayers.Count(); ++i )
++	{
++		CBasePlayer *pExtra = ToBasePlayer( m_CoopExtraPlayers[i].Get() );
++		if ( !pExtra )
++			continue;
++		if ( HasSpawnFlags( SF_CAMERA_PLAYER_NOT_SOLID ) )
++		{
++			pExtra->RemoveSolidFlags( FSOLID_NOT_SOLID );
++		}
++		if ( pExtra->GetViewEntity() == this )
++		{
++			pExtra->SetViewEntity( pExtra );
++		}
++		pExtra->EnableControl( TRUE );
++		if ( pExtra->GetActiveWeapon() )
++		{
++			pExtra->GetActiveWeapon()->RemoveEffects( EF_NODRAW );
++		}
++		if ( i < m_CoopExtraOldTakeDamage.Count() )
++		{
++			pExtra->m_takedamage = m_CoopExtraOldTakeDamage[i];
++		}
++	}
++	m_CoopExtraPlayers.RemoveAll();
++	m_CoopExtraOldTakeDamage.RemoveAll();
++
+ 	m_state = USE_OFF;
+ 	m_flReturnTime = gpGlobals->curtime;
+ 	SetThink( NULL );
+diff --git a/src/game/server/world.cpp b/src/game/server/world.cpp
+index 55c1e7b..f87835d 100644
+--- a/src/game/server/world.cpp
++++ b/src/game/server/world.cpp
+@@ -672,7 +672,13 @@ void CWorld::Precache( void )
+ 	// =================================================
+ 	//	Initialize NPC Relationships
+ 	// =================================================
++	#ifdef HL2MP
++	// HL2MP inherits the empty CGameRules implementation.
++	extern void InitHL2CampaignRelationships();
++	InitHL2CampaignRelationships();
++#else
+ 	g_pGameRules->InitDefaultAIRelationships();
++#endif
+ 	CBaseCombatCharacter::InitInteractionSystem();
+ 
+ 	// Call all registered precachers.
+diff --git a/src/game/shared/basecombatweapon_shared.cpp b/src/game/shared/basecombatweapon_shared.cpp
+index 59ecfdf..041286f 100644
+--- a/src/game/shared/basecombatweapon_shared.cpp
++++ b/src/game/shared/basecombatweapon_shared.cpp
+@@ -169,6 +169,17 @@ void CBaseCombatWeapon::GiveDefaultAmmo( void )
+ //-----------------------------------------------------------------------------
+ void CBaseCombatWeapon::Spawn( void )
+ {
++#if !defined( CLIENT_DLL ) && defined( HL2MP )
++	// Remove Valve's dev direct-map-load starter weapon templates (global_newgame_spawner_*)
++	// because HL2 Co-op VR already grants the canonical chapter loadout via ApplyLoadoutToPlayer.
++	const char *pszEntName = STRING( GetEntityName() );
++	if ( GetOwnerEntity() == NULL && pszEntName && Q_stristr( pszEntName, "global_newgame" ) != NULL )
++	{
++		UTIL_Remove( this );
++		return;
++	}
++#endif
++
+ 	bool bPrecacheAllowed = CBaseEntity::IsPrecacheAllowed();
+ 	if (!bPrecacheAllowed)
+ 	{
+diff --git a/src/game/shared/baseplayer_shared.cpp b/src/game/shared/baseplayer_shared.cpp
+index abbd319..ee33e56 100644
+--- a/src/game/shared/baseplayer_shared.cpp
++++ b/src/game/shared/baseplayer_shared.cpp
+@@ -41,6 +41,10 @@
+ #include "weapon_c4.h"
+ #endif // CSTRIKE_DLL
+ 
++#if !defined( CLIENT_DLL ) && defined( HL2MP )
++#include "hl2mp_player.h"
++#endif
++
+ #include "in_buttons.h"
+ #include "engine/IEngineSound.h"
+ #include "tier0/vprof.h"
+@@ -437,9 +441,10 @@ void CBasePlayer::CacheVehicleView( void )
+ 
+ 				Vector vehicleEyeOrigin;
+ 				QAngle vehicleEyeAngles;
+-				pVehicleAnimating->GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles );
+-
+-				g_ClientVirtualReality.OverrideTorsoTransform( vehicleEyeOrigin, vehicleEyeAngles );
++				if ( eyeAttachmentIndex > 0 && pVehicleAnimating->GetAttachment( eyeAttachmentIndex, vehicleEyeOrigin, vehicleEyeAngles ) )
++					g_ClientVirtualReality.OverrideTorsoTransform( vehicleEyeOrigin, vehicleEyeAngles );
++				else
++					g_ClientVirtualReality.CancelTorsoTransformOverride();
+ 			}
+ 		}
+ #endif
+@@ -1095,6 +1100,81 @@ CBaseEntity *CBasePlayer::FindUseEntity()
+ 	// try the hit entity if there is one, or the ground entity if there isn't.
+ 	CBaseEntity *pNearest = NULL;
+ 
++#if !defined( CLIENT_DLL ) && defined( HL2MP )
++	// HL2 Co-op VR: allow grabbing props / pressing buttons directly with 6DoF hands first
++	CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( this );
++	if ( pVRPlayer && pVRPlayer->IsVRMode() )
++	{
++		const Vector vecOrigin = GetAbsOrigin();
++		const Vector handPositions[2] = {
++			vecOrigin + pVRPlayer->GetVRRightHandPos(),
++			vecOrigin + pVRPlayer->GetVRLeftHandPos()
++		};
++
++		const float flHandGrabRadius = 26.0f;
++		CBaseEntity *pBestHandEnt = NULL;
++		float flBestHandDist = flHandGrabRadius + 1.0f;
++
++		for ( int h = 0; h < 2; ++h )
++		{
++			if ( ( handPositions[h] - vecOrigin ).LengthSqr() < 0.0001f )
++				continue;
++
++			for ( CEntitySphereQuery sphere( handPositions[h], flHandGrabRadius ); ( pObject = sphere.GetCurrentEntity() ) != NULL; sphere.NextEntity() )
++			{
++				if ( !pObject || pObject == this )
++					continue;
++
++				CBaseEntity *pCandidate = pObject;
++				bool bUsable = IsUseableEntity( pCandidate, FCAP_USE_IN_RADIUS ) || IsUseableEntity( pCandidate, 0 );
++				while ( pCandidate && !bUsable && pCandidate->GetMoveParent() )
++				{
++					pCandidate = pCandidate->GetMoveParent();
++					bUsable = IsUseableEntity( pCandidate, FCAP_USE_IN_RADIUS ) || IsUseableEntity( pCandidate, 0 );
++				}
++				if ( !bUsable || !pCandidate || pCandidate == this )
++					continue;
++
++				Vector point;
++				pCandidate->CollisionProp()->CalcNearestPoint( handPositions[h], &point );
++				float dist = ( point - handPositions[h] ).Length();
++				if ( dist > flHandGrabRadius || dist >= flBestHandDist )
++					continue;
++
++				trace_t trWall;
++				UTIL_TraceLine( handPositions[h], point, MASK_SOLID_BRUSHONLY, this, COLLISION_GROUP_NONE, &trWall );
++				if ( trWall.fraction == 1.0f || trWall.m_pEnt == pCandidate )
++				{
++					pBestHandEnt = pCandidate;
++					flBestHandDist = dist;
++				}
++			}
++
++			if ( pBestHandEnt )
++				return pBestHandEnt;
++		}
++
++		// Short forward reach trace from the right hand before falling back to eye-ray search
++		if ( pVRPlayer->GetVRRightHandPos().LengthSqr() > 0.0001f )
++		{
++			Vector vecHandFwd;
++			AngleVectors( pVRPlayer->GetVRRightHandAng(), &vecHandFwd );
++			trace_t trHand;
++			UTIL_TraceHull( handPositions[0], handPositions[0] + vecHandFwd * 56.0f,
++				-Vector( 8, 8, 8 ), Vector( 8, 8, 8 ), useableContents, this, COLLISION_GROUP_NONE, &trHand );
++			CBaseEntity *pHandHit = trHand.m_pEnt;
++			bool bUsable = IsUseableEntity( pHandHit, 0 );
++			while ( pHandHit && !bUsable && pHandHit->GetMoveParent() )
++			{
++				pHandHit = pHandHit->GetMoveParent();
++				bUsable = IsUseableEntity( pHandHit, 0 );
++			}
++			if ( bUsable && pHandHit && pHandHit != this )
++				return pHandHit;
++		}
++	}
++#endif
++
+ 	const int NUM_TANGENTS = 8;
+ 	// trace a box at successive angles down
+ 	//							forward, 45 deg, 30 deg, 20 deg, 15 deg, 10 deg, -10, -15
 diff --git a/src/game/shared/baseviewmodel_shared.cpp b/src/game/shared/baseviewmodel_shared.cpp
 index 936f26d..6810973 100644
 --- a/src/game/shared/baseviewmodel_shared.cpp
@@ -2626,6 +6518,121 @@ index 936f26d..6810973 100644
  	if ( m_hWeapon.Get() && m_hWeapon.Get()->WantsToOverrideViewmodelAttachments() )
  		return m_hWeapon.Get()->GetAttachment( number, origin, angles );
  
+diff --git a/src/game/shared/hl2/hl2_gamerules.cpp b/src/game/shared/hl2/hl2_gamerules.cpp
+index cf7dd62..5301d3b 100644
+--- a/src/game/shared/hl2/hl2_gamerules.cpp
++++ b/src/game/shared/hl2/hl2_gamerules.cpp
+@@ -354,7 +354,13 @@ ConVar  alyx_darkness_force( "alyx_darkness_force", "0", FCVAR_CHEAT | FCVAR_REP
+ 	// Input   :
+ 	// Output  :
+ 	//------------------------------------------------------------------------------
++	void InitHL2CampaignRelationships();
+ 	void CHalfLife2::InitDefaultAIRelationships( void )
++	{
++		InitHL2CampaignRelationships();
++	}
++
++	void InitHL2CampaignRelationships()
+ 	{
+ 		int i, j;
+ 
+diff --git a/src/game/shared/hl2mp/hl2mp_gamerules.cpp b/src/game/shared/hl2mp/hl2mp_gamerules.cpp
+index 87a3cf6..45684b1 100644
+--- a/src/game/shared/hl2mp/hl2mp_gamerules.cpp
++++ b/src/game/shared/hl2mp/hl2mp_gamerules.cpp
+@@ -10,6 +10,7 @@
+ #include "gameeventdefs.h"
+ #include <KeyValues.h>
+ #include "ammodef.h"
++#include "hl2/hl2_shareddefs.h"
+ 
+ #ifdef CLIENT_DLL
+ 	#include "c_hl2mp_player.h"
+@@ -963,6 +964,21 @@ CAmmoDef *GetAmmoDef()
+ 		def.AddAmmoType("SMG1_Grenade",		DMG_BURN,					TRACER_NONE,			0,			0,			3,			0,							0 );
+ 		def.AddAmmoType("Grenade",			DMG_BURN,					TRACER_NONE,			0,			0,			5,			0,							0 );
+ 		def.AddAmmoType("slam",				DMG_BURN,					TRACER_NONE,			0,			0,			5,			0,							0 );
++		// Keep the original MP indices stable. The jeep damage cvar is server-only.
++#ifdef CLIENT_DLL
++		def.AddAmmoType("GaussEnergy", DMG_SHOCK, TRACER_NONE, 15, 15, 0, BULLET_IMPULSE(650, 8000), 0 );
++#else
++		def.AddAmmoType("GaussEnergy", DMG_SHOCK, TRACER_NONE, "sk_jeep_gauss_damage", "sk_jeep_gauss_damage", "sk_max_gauss_round", BULLET_IMPULSE(650, 8000), 0 );
++#endif
++		def.AddAmmoType("AirboatGun", DMG_AIRBOAT, TRACER_LINE, "sk_plr_dmg_airboat", "sk_npc_dmg_airboat", NULL, BULLET_IMPULSE(10, 600), 0 );
++		// Campaign gunships, snipers, helicopters and striders look these up by name.
++		def.AddAmmoType("SniperRound", DMG_BULLET | DMG_SNIPER, TRACER_NONE, "sk_plr_dmg_sniper_round", "sk_npc_dmg_sniper_round", "sk_max_sniper_round", BULLET_IMPULSE(650, 6000), 0 );
++		def.AddAmmoType("SniperPenetratedRound", DMG_BULLET | DMG_SNIPER, TRACER_NONE, "sk_dmg_sniper_penetrate_plr", "sk_dmg_sniper_penetrate_npc", "sk_max_sniper_round", BULLET_IMPULSE(150, 6000), 0 );
++		def.AddAmmoType("CombineCannon", DMG_BULLET, TRACER_LINE, "sk_npc_dmg_gunship_to_plr", "sk_npc_dmg_gunship", NULL, 1.5 * 750 * 12, 0 );
++		def.AddAmmoType("StriderMinigun", DMG_BULLET, TRACER_LINE, 5, 15,15, 1.0 * 750 * 12, AMMO_FORCE_DROP_IF_CARRIED );
++		def.AddAmmoType("StriderMinigunDirect", DMG_BULLET, TRACER_LINE, 2, 2, 15, 1.0 * 750 * 12, AMMO_FORCE_DROP_IF_CARRIED );
++		def.AddAmmoType("HelicopterGun", DMG_BULLET, TRACER_LINE_AND_WHIZ, "sk_npc_dmg_helicopter_to_plr", "sk_npc_dmg_helicopter", "sk_max_smg1", BULLET_IMPULSE(400, 1225), AMMO_FORCE_DROP_IF_CARRIED | AMMO_INTERPRET_PLRDAMAGE_AS_DAMAGE_TO_PLAYER );
++		def.AddAmmoType("CombineHeavyCannon", DMG_BULLET, TRACER_LINE, 40, 40, NULL, 10 * 750 * 12, AMMO_FORCE_DROP_IF_CARRIED );
+ 	}
+ 
+ 	return &def;
+diff --git a/src/game/shared/hl2mp/hl2mp_player_shared.cpp b/src/game/shared/hl2mp/hl2mp_player_shared.cpp
+index 503d498..b11232f 100644
+--- a/src/game/shared/hl2mp/hl2mp_player_shared.cpp
++++ b/src/game/shared/hl2mp/hl2mp_player_shared.cpp
+@@ -70,55 +70,9 @@ Vector CHL2MP_Player::GetAttackSpread( CBaseCombatWeapon *pWeapon, CBaseEntity *
+ //-----------------------------------------------------------------------------
+ void CHL2MP_Player::PlayStepSound( Vector &vecOrigin, surfacedata_t *psurface, float fvol, bool force )
+ {
+-	if ( gpGlobals->maxClients > 1 && !sv_footsteps.GetFloat() )
+-		return;
+-
+-#if defined( CLIENT_DLL )
+-	// during prediction play footstep sounds only once
+-	if ( !prediction->IsFirstTimePredicted() )
+-		return;
+-#endif
+-
+-	if ( GetFlags() & FL_DUCKING )
+-		return;
+-
+-	m_Local.m_nStepside = !m_Local.m_nStepside;
+-
+-	char szStepSound[128];
+-
+-	if ( m_Local.m_nStepside )
+-	{
+-		Q_snprintf( szStepSound, sizeof( szStepSound ), "%s.RunFootstepLeft", g_ppszPlayerSoundPrefixNames[m_iPlayerSoundType] );
+-	}
+-	else
+-	{
+-		Q_snprintf( szStepSound, sizeof( szStepSound ), "%s.RunFootstepRight", g_ppszPlayerSoundPrefixNames[m_iPlayerSoundType] );
+-	}
+-
+-	CSoundParameters params;
+-	if ( GetParametersForSound( szStepSound, params, NULL ) == false )
+-		return;
+-
+-	CRecipientFilter filter;
+-	filter.AddRecipientsByPAS( vecOrigin );
+-
+-#ifndef CLIENT_DLL
+-	// im MP, server removed all players in origins PVS, these players 
+-	// generate the footsteps clientside
+-	if ( gpGlobals->maxClients > 1 )
+-		filter.RemoveRecipientsByPVS( vecOrigin );
+-#endif
+-
+-	EmitSound_t ep;
+-	ep.m_nChannel = CHAN_BODY;
+-	ep.m_pSoundName = params.soundname;
+-	ep.m_flVolume = fvol;
+-	ep.m_SoundLevel = params.soundlevel;
+-	ep.m_nFlags = 0;
+-	ep.m_nPitch = params.pitch;
+-	ep.m_pOrigin = &vecOrigin;
+-
+-	EmitSound( filter, entindex(), ep );
++	// Use standard Half-Life 2 surface-material footsteps (concrete, metal, wood, water, etc.)
++	// instead of HL2MP's NPC_CombineS mechanical armor clanks.
++	BaseClass::PlayStepSound( vecOrigin, psurface, fvol, force );
+ }
+ 
+ 
 diff --git a/src/game/shared/hl2mp/weapon_crossbow.cpp b/src/game/shared/hl2mp/weapon_crossbow.cpp
 index 66fa535..7a7863f 100644
 --- a/src/game/shared/hl2mp/weapon_crossbow.cpp
@@ -2699,8 +6706,302 @@ index 66fa535..7a7863f 100644
 +}
 +#endif
 +
+diff --git a/src/game/shared/hl2mp/weapon_physcannon.cpp b/src/game/shared/hl2mp/weapon_physcannon.cpp
+index 26fdfef..171cb4a 100644
+--- a/src/game/shared/hl2mp/weapon_physcannon.cpp
++++ b/src/game/shared/hl2mp/weapon_physcannon.cpp
+@@ -408,6 +408,15 @@ void CGrabController::ComputeMaxSpeed( CBaseEntity *pEntity, IPhysicsObject *pPh
+ 
+ QAngle CGrabController::TransformAnglesToPlayerSpace( const QAngle &anglesIn, CBasePlayer *pPlayer )
+ {
++#ifndef CLIENT_DLL
++	CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( pPlayer );
++	if ( pVRPlayer && pVRPlayer->IsVRMode() && pPlayer->GetUseEntity() != NULL )
++	{
++		matrix3x4_t matHand;
++		AngleMatrix( pVRPlayer->GetVRRightHandAng(), matHand );
++		return TransformAnglesToLocalSpace( anglesIn, matHand );
++	}
++#endif
+ 	if ( m_bIgnoreRelativePitch )
+ 	{
+ 		matrix3x4_t test;
+@@ -421,6 +430,15 @@ QAngle CGrabController::TransformAnglesToPlayerSpace( const QAngle &anglesIn, CB
+ 
+ QAngle CGrabController::TransformAnglesFromPlayerSpace( const QAngle &anglesIn, CBasePlayer *pPlayer )
+ {
++#ifndef CLIENT_DLL
++	CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( pPlayer );
++	if ( pVRPlayer && pVRPlayer->IsVRMode() && pPlayer->GetUseEntity() != NULL )
++	{
++		matrix3x4_t matHand;
++		AngleMatrix( pVRPlayer->GetVRRightHandAng(), matHand );
++		return TransformAnglesToWorldSpace( anglesIn, matHand );
++	}
++#endif
+ 	if ( m_bIgnoreRelativePitch )
+ 	{
+ 		matrix3x4_t test;
+@@ -493,7 +511,7 @@ void CGrabController::AttachEntity( CBasePlayer *pPlayer, CBaseEntity *pEntity,
+ 
+ 	m_errorTime = -1.0f; // 1 seconds until error starts accumulating
+ 	m_error = 0;
+-	m_contactAmount = 0;
++	m_contactAmount = 1.0f;
+ 
+ 	m_attachedAnglesPlayerSpace = TransformAnglesToPlayerSpace( angles, pPlayer );
+ 	if ( m_angleAlignment != 0 )
+@@ -602,13 +620,13 @@ IMotionEvent::simresult_e CGrabController::Simulate( IPhysicsMotionController *p
+ 	game_shadowcontrol_params_t shadowParams = m_shadow;
+ 	if ( InContactWithHeavyObject( pObject, GetLoadWeight() ) )
+ 	{
+-		m_contactAmount = Approach( 0.1f, m_contactAmount, deltaTime*2.0f );
++		m_contactAmount = Approach( 0.4f, m_contactAmount, deltaTime*4.0f );
+ 	}
+ 	else
+ 	{
+-		m_contactAmount = Approach( 1.0f, m_contactAmount, deltaTime*2.0f );
++		m_contactAmount = Approach( 1.0f, m_contactAmount, deltaTime*6.0f );
+ 	}
+-	shadowParams.maxAngular = m_shadow.maxAngular * m_contactAmount * m_contactAmount * m_contactAmount;
++	shadowParams.maxAngular = m_shadow.maxAngular * m_contactAmount * m_contactAmount;
+ #ifndef CLIENT_DLL
+ 	m_timeToArrive = pObject->ComputeShadowControl( shadowParams, m_timeToArrive, deltaTime );
+ #else
+@@ -673,6 +691,10 @@ public:
+ private:
+ 	CGrabController		m_grabController;
+ 	CBasePlayer			*m_pPlayer;
++	float				m_flPickupTime;
++	bool				m_bUseHeldSincePickup;
++	int					m_nSavedCollisionGroup;
++	bool				m_bSavedCollisionGroup;
+ };
+ 
+ LINK_ENTITY_TO_CLASS( player_pickup, CPlayerPickupController );
+@@ -709,18 +731,31 @@ void CPlayerPickupController::Init( CBasePlayer *pPlayer, CBaseEntity *pObject )
+ 		pObject->SetCollisionGroup( COLLISION_GROUP_INTERACTIVE_DEBRIS );
+ 	}
+ 
++	m_nSavedCollisionGroup = pObject->GetCollisionGroup();
++	m_bSavedCollisionGroup = false;
++	if ( pOwner && pOwner->IsVRMode() )
++	{
++		// In VR, switch held prop temporarily to COLLISION_GROUP_WEAPON so it does not collide
++		// with the player's own 32x32x72 hull when brought close to the body/face, while still
++		// colliding with walls, tables, and other props. Restored on release/throw.
++		pObject->SetCollisionGroup( COLLISION_GROUP_WEAPON );
++		m_bSavedCollisionGroup = true;
++	}
++
+ 	// done so I'll go across level transitions with the player
+ 	SetParent( pPlayer );
+ 	m_grabController.SetIgnorePitch( true );
+ 	m_grabController.SetAngleAlignment( DOT_30DEGREE );
+ 	m_pPlayer = pPlayer;
++	m_flPickupTime = gpGlobals->curtime;
++	m_bUseHeldSincePickup = ( ( pPlayer->m_nButtons & IN_USE ) != 0 );
+ 	IPhysicsObject *pPhysics = pObject->VPhysicsGetObject();
+ 	Pickup_OnPhysGunPickup( pObject, m_pPlayer );
+ 	
++	m_pPlayer->SetUseEntity( this );
+ 	m_grabController.AttachEntity( pPlayer, pObject, pPhysics, false, vec3_origin, false );
+ 	
+ 	m_pPlayer->m_Local.m_iHideHUD |= HIDEHUD_WEAPONSELECTION;
+-	m_pPlayer->SetUseEntity( this );
+ #endif
+ }
+ 
+@@ -740,11 +775,61 @@ void CPlayerPickupController::Shutdown( bool bThrown )
+ 		bClearVelocity = true;
+ 	}
+ 
++	Vector vecVRThrow( 0, 0, 0 );
++	bool bDoVRThrow = false;
++	if ( !bThrown && pObject != NULL && m_pPlayer )
++	{
++		CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( m_pPlayer );
++		if ( pVRPlayer && pVRPlayer->IsVRMode() )
++		{
++			Vector vecHandPeak = pVRPlayer->GetVRHandThrowVelocity( 1 );
++			Vector vecPropVel( 0, 0, 0 );
++			if ( pObject->VPhysicsGetObject() )
++			{
++				pObject->VPhysicsGetObject()->GetVelocity( &vecPropVel, NULL );
++			}
++			vecVRThrow = ( vecHandPeak.LengthSqr() >= vecPropVel.LengthSqr() ) ? vecHandPeak : vecPropVel;
++			if ( vecVRThrow.Length() > 18.0f )
++			{
++				bDoVRThrow = true;
++				bClearVelocity = false;
++			}
++		}
++	}
++
+ 	m_grabController.DetachEntity( bClearVelocity );
+ 
+ 	if ( pObject != NULL )
+ 	{
+-		Pickup_OnPhysGunDrop( pObject, m_pPlayer, bThrown ? THROWN_BY_PLAYER : DROPPED_BY_PLAYER );
++		if ( m_bSavedCollisionGroup )
++		{
++			pObject->SetCollisionGroup( m_nSavedCollisionGroup );
++			m_bSavedCollisionGroup = false;
++		}
++
++		// HL2 Co-op VR: impart strong 6DoF peak hand-swing throw velocity + natural spin on release
++		if ( bDoVRThrow )
++		{
++			IPhysicsObject *pPhys = pObject->VPhysicsGetObject();
++			if ( pPhys && pPhys->IsMoveable() )
++			{
++				float flRawSpeed = vecVRThrow.Length();
++				Vector vecThrowVel = vecVRThrow * 1.90f;
++				vecThrowVel.z += flRawSpeed * 0.14f;
++				float flThrowSpeed = vecThrowVel.Length();
++				if ( flThrowSpeed > 900.0f )
++				{
++					vecThrowVel *= ( 900.0f / flThrowSpeed );
++				}
++				AngularImpulse angVel;
++				pPhys->GetVelocity( NULL, &angVel );
++				angVel += RandomAngularImpulse( -120.0f, 120.0f ) * clamp( flRawSpeed / 200.0f, 0.25f, 1.8f );
++				pPhys->Wake();
++				pPhys->SetVelocityInstantaneous( &vecThrowVel, &angVel );
++			}
++		}
++
++		Pickup_OnPhysGunDrop( pObject, m_pPlayer, ( bThrown || bDoVRThrow ) ? THROWN_BY_PLAYER : DROPPED_BY_PLAYER );
+ 	}
+ 
+ 	if ( m_pPlayer )
+@@ -782,9 +867,33 @@ void CPlayerPickupController::Use( CBaseEntity *pActivator, CBaseEntity *pCaller
+ 	{
+ 		CBaseEntity *pAttached = m_grabController.GetAttached();
+ 
++		float flMaxError = 12.0f;
++#ifndef CLIENT_DLL
++		CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( m_pPlayer );
++		const bool bIsVR = ( pVRPlayer && pVRPlayer->IsVRMode() );
++		if ( bIsVR )
++		{
++			flMaxError = 48.0f;
++
++			// Natural VR Hold-to-Grab / Release-to-Throw:
++			// If the player held Grip/+use for >0.16s and then released it, drop/throw immediately!
++			// A quick tap (<0.16s) keeps toggle-carry so E-tap still works too.
++			const bool bUseDown = ( ( m_pPlayer->m_nButtons & IN_USE ) != 0 );
++			if ( m_bUseHeldSincePickup && !bUseDown )
++			{
++				m_bUseHeldSincePickup = false;
++				if ( ( gpGlobals->curtime - m_flPickupTime ) >= 0.16f )
++				{
++					Shutdown();
++					return;
++				}
++			}
++		}
++#endif
++
+ 		// UNDONE: Use vphysics stress to decide to drop objects
+ 		// UNDONE: Must fix case of forcing objects into the ground you're standing on (causes stress) before that will work
+-		if ( !pAttached || useType == USE_OFF || (m_pPlayer->m_nButtons & IN_ATTACK2) || m_grabController.ComputeError() > 12 )
++		if ( !pAttached || useType == USE_OFF || (m_pPlayer->m_nButtons & IN_ATTACK2) || m_grabController.ComputeError() > flMaxError )
+ 		{
+ 			Shutdown();
+ 			return;
+@@ -812,11 +921,26 @@ void CPlayerPickupController::Use( CBaseEntity *pActivator, CBaseEntity *pCaller
+ 		{
+ 			Shutdown( true );
+ 			Vector vecLaunch;
+-			m_pPlayer->EyeVectors( &vecLaunch );
++#ifndef CLIENT_DLL
++			if ( bIsVR )
++			{
++				AngleVectors( pVRPlayer->GetVRRightHandAng(), &vecLaunch );
++			}
++			else
++#endif
++			{
++				m_pPlayer->EyeVectors( &vecLaunch );
++			}
+ 			// JAY: Scale this with mass because some small objects really go flying
+ 			float massFactor = clamp( pPhys->GetMass(), 0.5, 15 );
+ 			massFactor = RemapVal( massFactor, 0.5, 15, 0.5, 4 );
+ 			vecLaunch *= player_throwforce.GetFloat() * massFactor;
++#ifndef CLIENT_DLL
++			if ( bIsVR )
++			{
++				vecLaunch += pVRPlayer->GetVRHandVelocity( 1 ) * ( pPhys->GetMass() * 0.5f );
++			}
++#endif
+ 
+ 			pPhys->ApplyForceCenter( vecLaunch );
+ 			AngularImpulse aVel = RandomAngularImpulse( -10, 10 ) * massFactor;
+@@ -827,7 +951,7 @@ void CPlayerPickupController::Use( CBaseEntity *pActivator, CBaseEntity *pCaller
+ 		if ( useType == USE_SET )
+ 		{
+ 			// update position
+-			m_grabController.UpdateObject( m_pPlayer, 12 );
++			m_grabController.UpdateObject( m_pPlayer, flMaxError );
+ 		}
+ 	}
+ }
+@@ -1879,6 +2003,52 @@ bool CGrabController::UpdateObject( CBasePlayer *pPlayer, float flError )
+ 		return true;
+ 	}
+ 	m_frameCount = gpGlobals->framecount;
++
++#ifndef CLIENT_DLL
++	// HL2 Co-op VR: when carrying a prop by hand (+use), hold it directly at the 6DoF right hand
++	CHL2MP_Player *pVRPlayer = ToHL2MPPlayer( pPlayer );
++	if ( pVRPlayer && pVRPlayer->IsVRMode() && pPlayer->GetUseEntity() != NULL )
++	{
++		Vector handFwd, handRight, handUp;
++		QAngle handAngles = pVRPlayer->GetVRRightHandAng();
++		AngleVectors( handAngles, &handFwd, &handRight, &handUp );
++
++		Vector handPos = pVRPlayer->GetAbsOrigin() + pVRPlayer->GetVRRightHandPos();
++		Vector radial = physcollision->CollideGetExtent( pPhys->GetCollide(), vec3_origin, pEntity->GetAbsAngles(), -handFwd );
++		float flPropExtent = clamp( fabs( DotProduct( handFwd, radial ) ), 2.0f, 16.0f );
++		// Keep held props seated close in the palm so the player can inspect them up close
++		// and bring them right up to their face/chest without being pushed away.
++		float flCarryOffset = clamp( flPropExtent * 0.55f, 1.5f, 9.0f );
++		Vector end = handPos + handFwd * flCarryOffset;
++
++		// Keep held props from being shoved through solid walls
++		Vector vecEye = pPlayer->EyePosition();
++		trace_t trWall;
++		CTraceFilterSkipTwoEntities wallFilter( pPlayer, pEntity, COLLISION_GROUP_NONE );
++		Ray_t rayWall;
++		rayWall.Init( vecEye, end );
++		enginetrace->TraceRay( rayWall, MASK_SOLID_BRUSHONLY, &wallFilter, &trWall );
++		if ( trWall.fraction < 1.0f )
++		{
++			Vector vecDir = end - vecEye;
++			float flLen = VectorNormalize( vecDir );
++			if ( flLen > 0.01f )
++			{
++				end = trWall.endpos - vecDir * clamp( flPropExtent * 0.35f, 1.5f, 5.0f );
++			}
++		}
++
++		QAngle angles = TransformAnglesFromPlayerSpace( m_attachedAnglesPlayerSpace, pPlayer );
++		matrix3x4_t attachedToWorld;
++		Vector offset;
++		AngleMatrix( angles, attachedToWorld );
++		VectorRotate( m_attachedPositionObjectSpace, attachedToWorld, offset );
++
++		SetTargetPosition( end - offset, angles );
++		return true;
++	}
++#endif
++
+ 	Vector forward, right, up;
+ 	QAngle playerAngles = pPlayer->EyeAngles();
+ 
 diff --git a/src/game/shared/hl2mp/weapon_rpg.cpp b/src/game/shared/hl2mp/weapon_rpg.cpp
-index 1859958..1e6a434 100644
+index 1859958..7b66b77 100644
 --- a/src/game/shared/hl2mp/weapon_rpg.cpp
 +++ b/src/game/shared/hl2mp/weapon_rpg.cpp
 @@ -15,7 +15,12 @@
@@ -2764,3 +7065,127 @@ index 1859958..1e6a434 100644
  	int	attachmentID = ( ShouldDrawUsingViewModel() ) ? RPG_GUIDE_ATTACHMENT : RPG_GUIDE_ATTACHMENT_3RD;
  
  	GetWeaponAttachment( attachmentID, vecAttachment, &vecDir );
+@@ -2186,7 +2223,11 @@ void CLaserDot::TurnOn( void )
+ 	m_bIsOn = true;
+ 	if ( m_bVisibleLaserDot )
+ 	{
+-		//BaseClass::TurnOn();
++		RemoveEffects( EF_NODRAW );
++	}
++	else
++	{
++		AddEffects( EF_NODRAW );
+ 	}
+ }
+ 
+@@ -2197,10 +2238,7 @@ void CLaserDot::TurnOn( void )
+ void CLaserDot::TurnOff( void )
+ {
+ 	m_bIsOn = false;
+-	if ( m_bVisibleLaserDot )
+-	{
+-		//BaseClass::TurnOff();
+-	}
++	AddEffects( EF_NODRAW );
+ }
+ 
+ 
+@@ -2209,6 +2247,8 @@ void CLaserDot::TurnOff( void )
+ //-----------------------------------------------------------------------------
+ void CLaserDot::MakeInvisible( void )
+ {
++	m_bVisibleLaserDot = false;
++	AddEffects( EF_NODRAW );
+ }
+ 
+ #ifdef CLIENT_DLL
+@@ -2218,6 +2258,9 @@ void CLaserDot::MakeInvisible( void )
+ //-----------------------------------------------------------------------------
+ int CLaserDot::DrawModel( int flags )
+ {
++	if ( IsEffectActive( EF_NODRAW ) )
++		return 0;
++
+ 	color32 color={255,255,255,255};
+ 	Vector	vecAttachment, vecDir;
+ 	QAngle	angles;
+@@ -2255,6 +2298,9 @@ int CLaserDot::DrawModel( int flags )
+ 	{
+ 		// Just use our position if we can't predict it otherwise
+ 		endPos = GetAbsOrigin();
++		// Never draw an enemy APC/NPC laser dot right inside the player's camera/eyes
++		if ( ( endPos - CurrentViewOrigin() ).LengthSqr() < ( 18.0f * 18.0f ) )
++			return 0;
+ 	}
+ 
+ 	// Randomly flutter
+diff --git a/src/game/shared/hl2mp/weapon_stunstick.cpp b/src/game/shared/hl2mp/weapon_stunstick.cpp
+index 0d813be..1638386 100644
+--- a/src/game/shared/hl2mp/weapon_stunstick.cpp
++++ b/src/game/shared/hl2mp/weapon_stunstick.cpp
+@@ -60,6 +60,7 @@ public:
+ 
+ #ifndef CLIENT_DLL
+ 	DECLARE_ACTTABLE();
++	int CapabilitiesGet() OVERRIDE { return bits_CAP_WEAPON_MELEE_ATTACK1; }
+ #endif
+ 
+ #ifdef CLIENT_DLL
+@@ -155,6 +156,8 @@ PRECACHE_WEAPON_REGISTER( weapon_stunstick );
+ 
+ acttable_t	CWeaponStunStick::m_acttable[] = 
+ {
++	{ ACT_MELEE_ATTACK1, ACT_MELEE_ATTACK_SWING, true },
++	{ ACT_IDLE_ANGRY, ACT_IDLE_ANGRY_MELEE, true },
+ 	{ ACT_RANGE_ATTACK1,				ACT_RANGE_ATTACK_SLAM, true },
+ 	{ ACT_HL2MP_IDLE,					ACT_HL2MP_IDLE_MELEE,					false },
+ 	{ ACT_HL2MP_RUN,					ACT_HL2MP_RUN_MELEE,					false },
+@@ -247,6 +250,20 @@ void CWeaponStunStick::ImpactEffect( trace_t &traceHit )
+ #ifndef CLIENT_DLL
+ 
+ 
++// NPC code cannot include the single-player baton class in an HL2MP build.
++bool HL2MPBatonActive( CBaseCombatWeapon *weapon )
++{
++	CWeaponStunStick *stick = dynamic_cast<CWeaponStunStick *>( weapon );
++	return stick && stick->GetStunState();
++}
++
++void HL2MPSetBatonActive( CBaseCombatWeapon *weapon, bool active )
++{
++	CWeaponStunStick *stick = dynamic_cast<CWeaponStunStick *>( weapon );
++	if ( stick && stick->GetStunState() != active )
++		stick->SetStunState( active );
++}
++
+ int CWeaponStunStick::WeaponMeleeAttack1Condition( float flDot, float flDist )
+ {
+ 	// Attempt to lead the target (needed because citizens can't hit manhacks with the crowbar!)
+@@ -358,6 +375,16 @@ void CWeaponStunStick::Operator_HandleAnimEvent( animevent_t *pEvent, CBaseComba
+ 				WeaponSound( MELEE_HIT );
+ 
+ 				CBasePlayer *pPlayer = ToBasePlayer( pHurt );
++				CNPC_MetroPolice *cop = dynamic_cast<CNPC_MetroPolice *>( pOperator );
++				if ( cop && pPlayer )
++				{
++					if ( cop->ShouldKnockOutTarget( pPlayer ) )
++					{
++						cop->KnockOutTarget( pPlayer );
++						break;
++					}
++					cop->StunnedTarget( pPlayer );
++				}
+ 
+ 				bool bFlashed = false;
+ 				
+@@ -429,8 +456,8 @@ void CWeaponStunStick::SetStunState( bool state )
+ 		Vector vecAttachment;
+ 		QAngle vecAttachmentAngles;
+ 
+-		GetAttachment( 1, vecAttachment, vecAttachmentAngles );
+-		g_pEffects->Sparks( vecAttachment );
++		if ( GetAttachment( 1, vecAttachment, vecAttachmentAngles ) )
++			g_pEffects->Sparks( vecAttachment );
+ 
+ 		//FIXME: END - Move to client-side
+ 

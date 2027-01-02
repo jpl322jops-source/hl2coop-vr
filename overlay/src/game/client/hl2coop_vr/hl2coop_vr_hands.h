@@ -80,4 +80,7 @@ void RenderVRHandsAndLaser(
 	bool bMenuPointerActive,
 	const Vector &menuHitPos );
 
+// Resets cached model/studiohdr/attachment pointers across level transitions.
+void HL2VRHands_OnLevelTransition();
+
 #endif // HL2COOP_VR_HANDS_H

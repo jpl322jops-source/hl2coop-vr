@@ -72,6 +72,7 @@ struct HL2VRInputState_t
 	bool		bJumpJustPressed;
 	bool		bReloadJustPressed;
 	bool		bUseJustPressed;
+	bool		bSprintJustPressed;
 	bool		bDuckJustPressed;
 	bool		bFlashlightJustPressed;
 	bool		bWeaponNextJustPressed;
@@ -194,6 +195,7 @@ private:
 	bool m_bAnalogAltFireLatched;
 	bool m_bSnapTurnLatched;
 	bool m_bStickWeaponSwitchLatched;
+	bool m_bSprintToggled;
 	bool m_bDuckToggled;
 	bool m_bPendingWeaponNext;
 	bool m_bPendingWeaponPrev;

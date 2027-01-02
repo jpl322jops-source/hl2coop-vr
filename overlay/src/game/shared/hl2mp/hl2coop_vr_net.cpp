@@ -13,6 +13,7 @@
 #include "c_baseplayer.h"
 #include "sourcevr/isourcevirtualreality.h"
 #include "hl2coop_vr/hl2coop_vr.h"
+#include "hl2coop_vr/hl2coop_vr_input.h"
 #endif
 
 // memdbgon must be the last include file in a .cpp file!!!
@@ -104,6 +105,7 @@ bool HL2VRNet_ParsePoseCommand( const CCommand &args, HL2VRNetPose_t &outPose )
 		outPose.angLeftHandAngles.Init();
 		outPose.vecRightHandOffset.Init();
 		outPose.angRightHandAngles.Init();
+		outPose.nGripMask = 0;
 		return true;
 	}
 
@@ -112,6 +114,7 @@ bool HL2VRNet_ParsePoseCommand( const CCommand &args, HL2VRNetPose_t &outPose )
 
 	HL2VRNetPose_t parsed;
 	parsed.bVRMode = true;
+	parsed.nGripMask = ( args.ArgC() >= 21 ) ? ( atoi( args[20] ) & 0x3 ) : 0;
 
 	if ( !ParseFiniteFloatArg( args, 2, parsed.vecHeadOffset.x ) ||
 		 !ParseFiniteFloatArg( args, 3, parsed.vecHeadOffset.y ) ||
@@ -145,7 +148,7 @@ bool HL2VRNet_ParsePoseCommand( const CCommand &args, HL2VRNetPose_t &outPose )
 //-----------------------------------------------------------------------------
 #ifdef CLIENT_DLL
 
-static ConVar hl2vr_net_rate( "hl2vr_net_rate", "25", FCVAR_ARCHIVE, "VR multiplayer pose sync send rate in Hz (10-60).", true, 10.0f, true, 60.0f );
+static ConVar hl2vr_net_rate( "hl2vr_net_rate", "60", FCVAR_ARCHIVE, "VR multiplayer pose sync send rate in Hz (10-66).", true, 10.0f, true, 66.0f );
 static ConVar hl2vr_net_enable( "hl2vr_net_enable", "1", FCVAR_ARCHIVE, "Enable sending local VR head and hand poses to multiplayer server." );
 
 static bool s_bLastSentVRMode = false;
@@ -155,8 +158,8 @@ static HL2VRNetPose_t s_LastSentPose;
 
 static bool HasPoseChangedSignificantly( const HL2VRNetPose_t &a, const HL2VRNetPose_t &b )
 {
-	const float flPosEpsSqr = 0.15f * 0.15f; // 0.15 inches
-	const float flAngEps = 0.4f;             // 0.4 degrees
+	const float flPosEpsSqr = 0.06f * 0.06f; // 0.06 inches
+	const float flAngEps = 0.2f;             // 0.2 degrees
 
 	if ( ( a.vecHeadOffset - b.vecHeadOffset ).LengthSqr() > flPosEpsSqr ||
 		 ( a.vecLeftHandOffset - b.vecLeftHandOffset ).LengthSqr() > flPosEpsSqr ||
@@ -173,7 +176,8 @@ static bool HasPoseChangedSignificantly( const HL2VRNetPose_t &a, const HL2VRNet
 		 fabsf( AngleDiff( a.angLeftHandAngles.z, b.angLeftHandAngles.z ) ) > flAngEps ||
 		 fabsf( AngleDiff( a.angRightHandAngles.x, b.angRightHandAngles.x ) ) > flAngEps ||
 		 fabsf( AngleDiff( a.angRightHandAngles.y, b.angRightHandAngles.y ) ) > flAngEps ||
-		 fabsf( AngleDiff( a.angRightHandAngles.z, b.angRightHandAngles.z ) ) > flAngEps )
+		 fabsf( AngleDiff( a.angRightHandAngles.z, b.angRightHandAngles.z ) ) > flAngEps ||
+		 a.nGripMask != b.nGripMask )
 	{
 		return true;
 	}
@@ -250,6 +254,14 @@ void HL2VRNet_SendLocalPose(
 	pose.bVRMode = true;
 	pose.vecHeadOffset = vecHeadWorldPos - vecPlayerOrigin;
 	pose.angHeadAngles = angHeadWorld;
+	pose.nGripMask = 0;
+	{
+		const HL2VRInputState_t &inp = g_Hl2CoopVRInput.GetState();
+		if ( inp.flLeftGripAnalog >= 0.55f )
+			pose.nGripMask |= 1;
+		if ( inp.flRightGripAnalog >= 0.55f )
+			pose.nGripMask |= 2;
+	}
 
 	// Build natural torso-relative fallback hand positions if a motion controller
 	// is temporarily offline/sleeping so hands never snap to feet (0,0,0).
@@ -287,7 +299,23 @@ void HL2VRNet_SendLocalPose(
 		s_flLastSendRealtime = 0.0f;
 	}
 
-	float flRate = clamp( hl2vr_net_rate.GetFloat(), 10.0f, 60.0f );
+	float flRate = clamp( hl2vr_net_rate.GetFloat(), 10.0f, 66.0f );
+	if ( ( pLocalPlayer->m_Local.m_iHideHUD & HIDEHUD_WEAPONSELECTION ) != 0 || pose.nGripMask != 0 )
+	{
+		// Keep held-prop & wall-climb hand tracking snappy at 60Hz
+		flRate = Max( flRate, 60.0f );
+	}
+
+	// Never exceed server's sv_quota_stringcmdspersecond (prevents #GameUI_Disconnect_TooManyCommands)
+	static ConVarRef s_cmdQuota( "sv_quota_stringcmdspersecond" );
+	if ( s_cmdQuota.IsValid() && s_cmdQuota.GetInt() > 0 )
+	{
+		float flSafeMax = Max( 10.0f, (float)s_cmdQuota.GetInt() - 10.0f );
+		if ( flRate > flSafeMax )
+		{
+			flRate = flSafeMax;
+		}
+	}
 	float flMinInterval = 1.0f / flRate;
 	float flElapsed = flNow - s_flLastSendRealtime;
 
@@ -305,13 +333,14 @@ void HL2VRNet_SendLocalPose(
 	Q_snprintf(
 		szCmd,
 		sizeof( szCmd ),
-		HL2VR_NET_POSE_CMD " 1 %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f",
+		HL2VR_NET_POSE_CMD " 1 %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %d",
 		pose.vecHeadOffset.x, pose.vecHeadOffset.y, pose.vecHeadOffset.z,
 		pose.angHeadAngles.x, pose.angHeadAngles.y, pose.angHeadAngles.z,
 		pose.vecLeftHandOffset.x, pose.vecLeftHandOffset.y, pose.vecLeftHandOffset.z,
 		pose.angLeftHandAngles.x, pose.angLeftHandAngles.y, pose.angLeftHandAngles.z,
 		pose.vecRightHandOffset.x, pose.vecRightHandOffset.y, pose.vecRightHandOffset.z,
-		pose.angRightHandAngles.x, pose.angRightHandAngles.y, pose.angRightHandAngles.z );
+		pose.angRightHandAngles.x, pose.angRightHandAngles.y, pose.angRightHandAngles.z,
+		pose.nGripMask );
 
 	// First activation packet is reliable so the server immediately switches m_bVRMode on;
 	// continuous high-rate updates are unreliable so they never overflow the reliable channel.
