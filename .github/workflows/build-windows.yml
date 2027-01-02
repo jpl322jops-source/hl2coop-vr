@@ -1,4 +1,4 @@
-name: Build Windows x64 (Flatscreen PC)
+name: Build Windows x64 (VR + Flatscreen PC)
 
 on:
   workflow_dispatch:
@@ -87,6 +87,6 @@ jobs:
         run: |
           gh release delete win64-latest --yes 2>$null | Out-Null
           gh release create win64-latest hl2coop_vr-windows-x64.zip `
-            --title "HL2 Co-op VR — Windows x64 (Flatscreen PC)" `
-            --notes "Ready-to-extract HL2 Co-op VR mod for Windows x64 (flatscreen PC). Extract the `hl2coop_vr` folder into `C:\Program Files (x86)\Steam\steamapps\sourcemods\` and restart Steam. Requires Half-Life 2 (220) and Source SDK Base 2013 Multiplayer (243750)." `
+            --title "HL2 Co-op VR — Windows x64 (VR + Flatscreen PC)" `
+            --notes "Ready-to-extract HL2 Co-op VR mod for Windows x64 (both SteamVR and Flatscreen PC). Extract the hl2coop_vr folder into C:\Program Files (x86)\Steam\steamapps\sourcemods\ and restart Steam. Launch options: VR = -hl2vr -console -novid (auto-loads openvr_api.dll from SteamVR), Flatscreen PC = -console -novid. Requires Half-Life 2 (220) and Source SDK Base 2013 Multiplayer (243750)." `
             --latest

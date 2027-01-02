@@ -37,6 +37,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d9.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #else
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -104,7 +107,350 @@ static void VRLog( const char *fmt, ... )
 	fclose( f );
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+//-----------------------------------------------------------------------------
+// Windows x64 Native VR Bridge:
+//   1. Auto-discovers 64-bit openvr_api.dll next to client.dll or from SteamVR
+//      via %LOCALAPPDATA%\openvr\openvrpaths.vrpath (zero manual DLL copying).
+//   2. Bridges Source's D3D9Ex eye render targets to D3D11 shared textures via
+//      GPU StretchRect so IVRCompositor::Submit(TextureType_DirectX) runs natively.
+//-----------------------------------------------------------------------------
+static int s_WinVRModuleAnchor = 0;
+
+typedef HRESULT ( WINAPI *PFN_D3D11CreateDevice )(
+	IDXGIAdapter *pAdapter,
+	D3D_DRIVER_TYPE DriverType,
+	HMODULE Software,
+	UINT Flags,
+	const D3D_FEATURE_LEVEL *pFeatureLevels,
+	UINT FeatureLevels,
+	UINT SDKVersion,
+	ID3D11Device **ppDevice,
+	D3D_FEATURE_LEVEL *pFeatureLevel,
+	ID3D11DeviceContext **ppImmediateContext );
+
+typedef HRESULT ( WINAPI *PFN_CreateDXGIFactory1 )( REFIID riid, void **ppFactory );
+
+struct WinVRBridge_t
+{
+	HMODULE hD3D11Lib;
+	HMODULE hDXGILib;
+	ID3D11Device *pD3D11Dev;
+	ID3D11DeviceContext *pD3D11Ctx;
+	IDirect3DDevice9 *pLastD3D9;
+	IDirect3DQuery9 *pEventQuery;
+	IDirect3DTexture9 *pD3D9Tex[2];
+	IDirect3DSurface9 *pD3D9Surf[2];
+	ID3D11Texture2D *pD3D11Tex[2];
+	UINT nWidth[2];
+	UINT nHeight[2];
+	D3DFORMAT nFmt[2];
+	bool bLoggedInitError;
+};
+
+static WinVRBridge_t s_WinVR = {};
+
+static void WinVR_ReleaseSharedEyes()
+{
+	for ( int i = 0; i < 2; ++i )
+	{
+		if ( s_WinVR.pD3D9Surf[i] ) { s_WinVR.pD3D9Surf[i]->Release(); s_WinVR.pD3D9Surf[i] = NULL; }
+		if ( s_WinVR.pD3D9Tex[i] )  { s_WinVR.pD3D9Tex[i]->Release();  s_WinVR.pD3D9Tex[i] = NULL; }
+		if ( s_WinVR.pD3D11Tex[i] ) { s_WinVR.pD3D11Tex[i]->Release(); s_WinVR.pD3D11Tex[i] = NULL; }
+		s_WinVR.nWidth[i] = 0;
+		s_WinVR.nHeight[i] = 0;
+		s_WinVR.nFmt[i] = D3DFMT_UNKNOWN;
+	}
+	if ( s_WinVR.pEventQuery )
+	{
+		s_WinVR.pEventQuery->Release();
+		s_WinVR.pEventQuery = NULL;
+	}
+}
+
+static void WinVR_Shutdown()
+{
+	WinVR_ReleaseSharedEyes();
+	if ( s_WinVR.pD3D11Ctx ) { s_WinVR.pD3D11Ctx->Release(); s_WinVR.pD3D11Ctx = NULL; }
+	if ( s_WinVR.pD3D11Dev ) { s_WinVR.pD3D11Dev->Release(); s_WinVR.pD3D11Dev = NULL; }
+	if ( s_WinVR.hDXGILib )  { FreeLibrary( s_WinVR.hDXGILib );  s_WinVR.hDXGILib = NULL; }
+	if ( s_WinVR.hD3D11Lib ) { FreeLibrary( s_WinVR.hD3D11Lib ); s_WinVR.hD3D11Lib = NULL; }
+	s_WinVR.pLastD3D9 = NULL;
+	s_WinVR.bLoggedInitError = false;
+}
+
+static bool WinVR_EnsureD3D11( IDirect3DDevice9 *pD3D9 )
+{
+	if ( !pD3D9 )
+		return false;
+
+	if ( s_WinVR.pLastD3D9 != pD3D9 )
+	{
+		WinVR_ReleaseSharedEyes();
+		s_WinVR.pLastD3D9 = pD3D9;
+	}
+
+	if ( !s_WinVR.pEventQuery )
+	{
+		pD3D9->CreateQuery( D3DQUERYTYPE_EVENT, &s_WinVR.pEventQuery );
+	}
+
+	if ( s_WinVR.pD3D11Dev )
+		return true;
+
+	if ( !s_WinVR.hD3D11Lib )
+		s_WinVR.hD3D11Lib = LoadLibraryA( "d3d11.dll" );
+	if ( !s_WinVR.hD3D11Lib )
+	{
+		if ( !s_WinVR.bLoggedInitError )
+		{
+			VRLog( "WinVR: Failed to load d3d11.dll" );
+			s_WinVR.bLoggedInitError = true;
+		}
+		return false;
+	}
+
+	PFN_D3D11CreateDevice pfnCreate = (PFN_D3D11CreateDevice)GetProcAddress( s_WinVR.hD3D11Lib, "D3D11CreateDevice" );
+	if ( !pfnCreate )
+		return false;
+
+	// Match the exact GPU adapter LUID used by Source's D3D9Ex device (important on dual-GPU laptops)
+	IDXGIAdapter1 *pMatchedAdapter = NULL;
+	IDirect3DDevice9Ex *pD3D9Ex = NULL;
+	if ( SUCCEEDED( pD3D9->QueryInterface( __uuidof( IDirect3DDevice9Ex ), (void **)&pD3D9Ex ) ) && pD3D9Ex )
+	{
+		D3DDEVICE_CREATION_PARAMETERS cp = {};
+		IDirect3D9Ex *pD3DExObj = NULL;
+		if ( SUCCEEDED( pD3D9Ex->GetCreationParameters( &cp ) ) &&
+			 SUCCEEDED( pD3D9Ex->GetDirect3D( &pD3DExObj ) ) && pD3DExObj )
+		{
+			LUID luid = {};
+			if ( SUCCEEDED( pD3DExObj->GetAdapterLUID( cp.AdapterOrdinal, &luid ) ) )
+			{
+				if ( !s_WinVR.hDXGILib )
+					s_WinVR.hDXGILib = LoadLibraryA( "dxgi.dll" );
+				PFN_CreateDXGIFactory1 pfnFactory = s_WinVR.hDXGILib
+					? (PFN_CreateDXGIFactory1)GetProcAddress( s_WinVR.hDXGILib, "CreateDXGIFactory1" )
+					: NULL;
+				IDXGIFactory1 *pFactory = NULL;
+				if ( pfnFactory && SUCCEEDED( pfnFactory( __uuidof( IDXGIFactory1 ), (void **)&pFactory ) ) && pFactory )
+				{
+					for ( UINT idx = 0; ; ++idx )
+					{
+						IDXGIAdapter1 *pCand = NULL;
+						if ( FAILED( pFactory->EnumAdapters1( idx, &pCand ) ) || !pCand )
+							break;
+						DXGI_ADAPTER_DESC1 desc = {};
+						if ( SUCCEEDED( pCand->GetDesc1( &desc ) ) &&
+							 desc.AdapterLuid.LowPart == luid.LowPart &&
+							 desc.AdapterLuid.HighPart == luid.HighPart )
+						{
+							pMatchedAdapter = pCand;
+							break;
+						}
+						pCand->Release();
+					}
+					pFactory->Release();
+				}
+			}
+			pD3DExObj->Release();
+		}
+		pD3D9Ex->Release();
+	}
+
+	const bool bHasMatched = ( pMatchedAdapter != NULL );
+	const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+	D3D_FEATURE_LEVEL chosen = D3D_FEATURE_LEVEL_11_0;
+	HRESULT hr = pfnCreate(
+		pMatchedAdapter,
+		pMatchedAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+		NULL,
+		D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+		levels, 2,
+		D3D11_SDK_VERSION,
+		&s_WinVR.pD3D11Dev,
+		&chosen,
+		&s_WinVR.pD3D11Ctx );
+
+	if ( pMatchedAdapter )
+		pMatchedAdapter->Release();
+
+	if ( FAILED( hr ) || !s_WinVR.pD3D11Dev )
+	{
+		if ( !s_WinVR.bLoggedInitError )
+		{
+			VRLog( "WinVR: D3D11CreateDevice failed hr=0x%08x", (unsigned int)hr );
+			s_WinVR.bLoggedInitError = true;
+		}
+		return false;
+	}
+
+	VRLog( "WinVR: D3D11 bridge initialized (featureLevel=0x%x matchedAdapter=%d)",
+		(unsigned int)chosen, bHasMatched ? 1 : 0 );
+	return true;
+}
+
+static bool WinVR_EnsureSharedEye( IDirect3DDevice9 *pD3D9, int eyeIdx, UINT w, UINT h, D3DFORMAT srcFmt )
+{
+	if ( !WinVR_EnsureD3D11( pD3D9 ) || w == 0 || h == 0 )
+		return false;
+
+	D3DFORMAT d3d9Fmt = D3DFMT_A8R8G8B8;
+	DXGI_FORMAT dxgiFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+	if ( srcFmt == D3DFMT_A8B8G8R8 || srcFmt == D3DFMT_X8B8G8R8 )
+	{
+		d3d9Fmt = D3DFMT_A8B8G8R8;
+		dxgiFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+	}
+
+	if ( s_WinVR.pD3D9Surf[eyeIdx] && s_WinVR.pD3D11Tex[eyeIdx] &&
+		 s_WinVR.nWidth[eyeIdx] == w && s_WinVR.nHeight[eyeIdx] == h && s_WinVR.nFmt[eyeIdx] == d3d9Fmt )
+	{
+		return true;
+	}
+
+	if ( s_WinVR.pD3D9Surf[eyeIdx] ) { s_WinVR.pD3D9Surf[eyeIdx]->Release(); s_WinVR.pD3D9Surf[eyeIdx] = NULL; }
+	if ( s_WinVR.pD3D9Tex[eyeIdx] )  { s_WinVR.pD3D9Tex[eyeIdx]->Release();  s_WinVR.pD3D9Tex[eyeIdx] = NULL; }
+	if ( s_WinVR.pD3D11Tex[eyeIdx] ) { s_WinVR.pD3D11Tex[eyeIdx]->Release(); s_WinVR.pD3D11Tex[eyeIdx] = NULL; }
+
+	IDirect3DTexture9 *pTex9 = NULL;
+	ID3D11Texture2D *pTex11 = NULL;
+
+	// Path A: D3D9Ex creates shared RT texture -> D3D11 opens shared handle (preferred for StretchRect)
+	HANDLE hShared = NULL;
+	HRESULT hr9 = pD3D9->CreateTexture( w, h, 1, D3DUSAGE_RENDERTARGET, d3d9Fmt, D3DPOOL_DEFAULT, &pTex9, &hShared );
+	if ( SUCCEEDED( hr9 ) && pTex9 && hShared )
+	{
+		HRESULT hr11 = s_WinVR.pD3D11Dev->OpenSharedResource( hShared, __uuidof( ID3D11Texture2D ), (void **)&pTex11 );
+		if ( FAILED( hr11 ) || !pTex11 )
+		{
+			VRLog( "WinVR: OpenSharedResource(eye=%d) failed hr=0x%08x; trying D3D11->D3D9 fallback", eyeIdx, (unsigned int)hr11 );
+			pTex9->Release();
+			pTex9 = NULL;
+		}
+	}
+	else if ( pTex9 )
+	{
+		pTex9->Release();
+		pTex9 = NULL;
+	}
+
+	// Path B: fallback — D3D11 creates shared texture -> D3D9 opens shared handle
+	if ( !pTex9 || !pTex11 )
+	{
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = w;
+		td.Height = h;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = dxgiFmt;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+		if ( SUCCEEDED( s_WinVR.pD3D11Dev->CreateTexture2D( &td, NULL, &pTex11 ) ) && pTex11 )
+		{
+			IDXGIResource *pRes = NULL;
+			HANDLE hFrom11 = NULL;
+			if ( SUCCEEDED( pTex11->QueryInterface( __uuidof( IDXGIResource ), (void **)&pRes ) ) && pRes )
+			{
+				pRes->GetSharedHandle( &hFrom11 );
+				pRes->Release();
+			}
+			if ( hFrom11 )
+			{
+				hr9 = pD3D9->CreateTexture( w, h, 1, D3DUSAGE_RENDERTARGET, d3d9Fmt, D3DPOOL_DEFAULT, &pTex9, &hFrom11 );
+				if ( FAILED( hr9 ) || !pTex9 )
+				{
+					pTex11->Release();
+					pTex11 = NULL;
+				}
+			}
+			else
+			{
+				pTex11->Release();
+				pTex11 = NULL;
+			}
+		}
+	}
+
+	if ( !pTex9 || !pTex11 )
+	{
+		if ( pTex9 ) pTex9->Release();
+		if ( pTex11 ) pTex11->Release();
+		VRLog( "WinVR: Failed to create shared eye texture %d (%ux%u fmt=%u)", eyeIdx, w, h, (unsigned int)srcFmt );
+		return false;
+	}
+
+	IDirect3DSurface9 *pSurf9 = NULL;
+	if ( FAILED( pTex9->GetSurfaceLevel( 0, &pSurf9 ) ) || !pSurf9 )
+	{
+		pTex9->Release();
+		pTex11->Release();
+		return false;
+	}
+
+	s_WinVR.pD3D9Tex[eyeIdx] = pTex9;
+	s_WinVR.pD3D9Surf[eyeIdx] = pSurf9;
+	s_WinVR.pD3D11Tex[eyeIdx] = pTex11;
+	s_WinVR.nWidth[eyeIdx] = w;
+	s_WinVR.nHeight[eyeIdx] = h;
+	s_WinVR.nFmt[eyeIdx] = d3d9Fmt;
+
+	VRLog( "WinVR: Shared eye[%d] ready (%ux%u d3d9Fmt=%u)", eyeIdx, w, h, (unsigned int)d3d9Fmt );
+	return true;
+}
+
+static bool WinVR_ReadSteamVRRuntimeDir( char *pOutDir, size_t nOutSize )
+{
+	if ( !pOutDir || nOutSize == 0 )
+		return false;
+	pOutDir[0] = '\0';
+
+	char localAppData[MAX_PATH] = {};
+	if ( GetEnvironmentVariableA( "LOCALAPPDATA", localAppData, sizeof( localAppData ) ) == 0 )
+		return false;
+
+	char vrPathFile[MAX_PATH * 2];
+	V_snprintf( vrPathFile, sizeof( vrPathFile ), "%s\\openvr\\openvrpaths.vrpath", localAppData );
+	FILE *f = fopen( vrPathFile, "rb" );
+	if ( !f )
+		return false;
+
+	char buf[8192];
+	size_t nRead = fread( buf, 1, sizeof( buf ) - 1, f );
+	fclose( f );
+	buf[nRead] = '\0';
+
+	const char *pKey = strstr( buf, "\"runtime\"" );
+	if ( !pKey )
+		return false;
+	const char *pBracket = strchr( pKey, '[' );
+	if ( !pBracket )
+		return false;
+	const char *pQ1 = strchr( pBracket, '"' );
+	if ( !pQ1 )
+		return false;
+	++pQ1;
+
+	size_t outLen = 0;
+	while ( *pQ1 && *pQ1 != '"' && outLen + 1 < nOutSize )
+	{
+		if ( *pQ1 == '\\' && ( pQ1[1] == '\\' || pQ1[1] == '/' ) )
+		{
+			pOutDir[outLen++] = '\\';
+			pQ1 += 2;
+		}
+		else
+		{
+			pOutDir[outLen++] = *pQ1++;
+		}
+	}
+	pOutDir[outLen] = '\0';
+	return outLen > 0;
+}
+#else
 // OpenGL FBO query for zero-copy texture submission on Linux (ToGL/OpenGL, launch with -gl)
 typedef void *( *PFN_SDL_GL_GetProcAddress )( const char *proc );
 typedef void ( *PFN_glGetIntegerv )( unsigned int pname, int *data );
@@ -324,20 +670,71 @@ bool CHl2CoopVR::LoadOpenVRRuntime()
 		return true;
 
 #ifdef _WIN32
+	char modDirPath[MAX_PATH * 2] = {};
+	char modDirWin64Path[MAX_PATH * 2] = {};
+	char clientDirPath[MAX_PATH * 2] = {};
+	char steamVrRuntimePath[MAX_PATH * 2] = {};
+
+	// 1. Check right next to client.dll (e.g. sourcemods\hl2coop_vr\bin\x64\openvr_api.dll)
+	HMODULE hSelf = NULL;
+	if ( GetModuleHandleExA( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		(LPCSTR)&s_WinVRModuleAnchor, &hSelf ) && hSelf )
+	{
+		char selfPath[MAX_PATH * 2] = {};
+		if ( GetModuleFileNameA( hSelf, selfPath, sizeof( selfPath ) ) > 0 )
+		{
+			char *slash = strrchr( selfPath, '\\' );
+			if ( slash )
+			{
+				*slash = '\0';
+				V_snprintf( clientDirPath, sizeof( clientDirPath ), "%s\\openvr_api.dll", selfPath );
+			}
+		}
+	}
+
+	// 2. Auto-discover SteamVR's own 64-bit openvr_api.dll via %LOCALAPPDATA%\openvr\openvrpaths.vrpath
+	char steamVrDir[MAX_PATH * 2] = {};
+	if ( WinVR_ReadSteamVRRuntimeDir( steamVrDir, sizeof( steamVrDir ) ) )
+	{
+		V_snprintf( steamVrRuntimePath, sizeof( steamVrRuntimePath ), "%s\\bin\\win64\\openvr_api.dll", steamVrDir );
+	}
+
+	// 3. Check relative to engine->GetGameDirectory()
+	const char *pszGameDir = engine ? engine->GetGameDirectory() : NULL;
+	if ( pszGameDir && pszGameDir[0] )
+	{
+		V_snprintf( modDirPath, sizeof( modDirPath ), "%s\\bin\\x64\\openvr_api.dll", pszGameDir );
+		V_snprintf( modDirWin64Path, sizeof( modDirWin64Path ), "%s\\bin\\win64\\openvr_api.dll", pszGameDir );
+	}
+
 	const char *candidates[] = {
+		clientDirPath[0] ? clientDirPath : NULL,
+		steamVrRuntimePath[0] ? steamVrRuntimePath : NULL,
+		modDirPath[0] ? modDirPath : NULL,
+		modDirWin64Path[0] ? modDirWin64Path : NULL,
 		"openvr_api.dll",
 		"bin\\x64\\openvr_api.dll",
-		"bin\\openvr_api.dll"
+		"bin\\win64\\openvr_api.dll",
+		"bin\\openvr_api.dll",
+		"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\openvr_api.dll",
+		"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Half-Life 2 VR\\bin\\x64\\openvr_api.dll"
 	};
 	for ( size_t i = 0; i < sizeof( candidates ) / sizeof( candidates[0] ); ++i )
 	{
+		if ( !candidates[i] )
+			continue;
 		m_pOpenVRLib = (void *)LoadLibraryA( candidates[i] );
 		if ( m_pOpenVRLib )
+		{
+			Msg( "[HL2CoopVR] Loaded OpenVR runtime: %s\n", candidates[i] );
+			VRLog( "Loaded OpenVR runtime: %s", candidates[i] );
 			break;
+		}
 	}
 	if ( !m_pOpenVRLib )
 	{
-		Warning( "[HL2CoopVR] Failed to load openvr_api.dll\n" );
+		Warning( "[HL2CoopVR] Failed to load openvr_api.dll (checked mod bin/x64, SteamVR vrpath, and PATH)\n" );
+		VRLog( "Failed to load openvr_api.dll (clientDir='%s' vrpath='%s')", clientDirPath, steamVrRuntimePath );
 		return false;
 	}
 	s_pfnVR_InitInternal        = (PFN_VR_InitInternal)GetProcAddress( (HMODULE)m_pOpenVRLib, "VR_InitInternal" );
@@ -540,6 +937,9 @@ void CHl2CoopVR::Shutdown()
 	HL2VRMenu_Shutdown();
 	Deactivate();
 	ShutdownRenderTargets();
+#ifdef _WIN32
+	WinVR_Shutdown();
+#endif
 	ShutdownOpenVRSession();
 	UnloadOpenVRRuntime();
 	m_bInitialized = false;
@@ -590,7 +990,108 @@ bool CHl2CoopVR::DoDistortionProcessing( VREye eEye )
 		return false;
 	}
 
-#ifndef _WIN32
+#ifdef _WIN32
+	IDirect3DDevice9 *pD3D9 = static_cast<IDirect3DDevice9 *>( m_pMatSystem->GetD3DDevice() );
+	if ( !pD3D9 )
+	{
+		if ( !m_bLoggedFirstSubmit )
+		{
+			VRLog( "WinVR: IMaterialSystem::GetD3DDevice() returned NULL" );
+			m_bLoggedFirstSubmit = true;
+		}
+		return false;
+	}
+
+	CMatRenderContextPtr pRenderContext( m_pMatSystem );
+	pRenderContext->Flush( true );
+	pRenderContext->PushRenderTargetAndViewport( pEyeRT );
+	pRenderContext->Flush( true );
+	IDirect3DSurface9 *pSrcSurf = NULL;
+	HRESULT hrRT = pD3D9->GetRenderTarget( 0, &pSrcSurf );
+	pRenderContext->PopRenderTargetAndViewport();
+
+	if ( FAILED( hrRT ) || !pSrcSurf )
+	{
+		if ( !m_bLoggedFirstSubmit )
+		{
+			VRLog( "WinVR: GetRenderTarget(0) failed hr=0x%08x", (unsigned int)hrRT );
+			m_bLoggedFirstSubmit = true;
+		}
+		return false;
+	}
+
+	D3DSURFACE_DESC desc = {};
+	pSrcSurf->GetDesc( &desc );
+
+	bool bSubmittedOk = false;
+	if ( WinVR_EnsureSharedEye( pD3D9, eyeIdx, desc.Width, desc.Height, desc.Format ) )
+	{
+		HRESULT hrCopy = pD3D9->StretchRect( pSrcSurf, NULL, s_WinVR.pD3D9Surf[eyeIdx], NULL, D3DTEXF_NONE );
+
+		// Flush D3D9 GPU commands so the shared D3D11 texture has the latest frame before SteamVR reads it
+		if ( s_WinVR.pEventQuery )
+		{
+			s_WinVR.pEventQuery->Issue( D3DISSUE_END );
+			s_WinVR.pEventQuery->GetData( NULL, 0, D3DGETDATA_FLUSH );
+		}
+
+		Texture_t vrTex;
+		vrTex.handle = (void *)s_WinVR.pD3D11Tex[eyeIdx];
+		vrTex.eType = ETextureType_TextureType_DirectX;
+		vrTex.eColorSpace = EColorSpace_ColorSpace_Auto;
+
+		VRTextureBounds_t bounds = { 0.0f, 0.0f, 1.0f, 1.0f };
+		EVREye ovrEye = ( eEye == VREye_Left ) ? EVREye_Eye_Left : EVREye_Eye_Right;
+		EVRCompositorError submitErr = m_pVRCompositor->Submit( ovrEye, &vrTex, &bounds, EVRSubmitFlags_Submit_Default );
+
+		bool bErrChanged = ( submitErr != EVRCompositorError_VRCompositorError_None && (int)submitErr != m_nLastSubmitErr[eyeIdx] );
+		m_nLastSubmitErr[eyeIdx] = (int)submitErr;
+
+		if ( submitErr == EVRCompositorError_VRCompositorError_InvalidTexture ||
+			 submitErr == EVRCompositorError_VRCompositorError_TextureIsOnWrongDevice )
+		{
+			WinVR_ReleaseSharedEyes();
+		}
+
+		m_bEyeSubmitted[eyeIdx] = true;
+		if ( eEye == VREye_Right || ( m_bEyeSubmitted[0] && m_bEyeSubmitted[1] ) )
+		{
+			m_bPosesValidForFrame = false;
+			if ( m_bInLevelTransition )
+			{
+				const bool stereoReady = m_bEyeSubmitted[0] && m_bEyeSubmitted[1] &&
+					m_nLastSubmitErr[0] == 0 && m_nLastSubmitErr[1] == 0;
+				if ( !stereoReady || !( m_bLevelReadyForFadeIn || ( engine && engine->IsInGame() ) ) )
+					m_nPostLoadStableFrames = 0;
+				else if ( ++m_nPostLoadStableFrames >= 3 )
+					FinishLevelTransition();
+			}
+		}
+
+		// Desktop mirror of left eye after both eyes are submitted
+		if ( eEye == VREye_Right && hl2vr_mirror.GetBool() && s_WinVR.pD3D9Surf[0] )
+		{
+			IDirect3DSurface9 *pBackBuf = NULL;
+			if ( SUCCEEDED( pD3D9->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &pBackBuf ) ) && pBackBuf )
+			{
+				pD3D9->StretchRect( s_WinVR.pD3D9Surf[0], NULL, pBackBuf, NULL, D3DTEXF_LINEAR );
+				pBackBuf->Release();
+			}
+		}
+
+		if ( !m_bLoggedFirstSubmit || bErrChanged )
+		{
+			VRLog( "WinVR Submit: eye=%d %ux%u fmt=%u copyHr=0x%08x submitErr=%d",
+				eyeIdx, desc.Width, desc.Height, (unsigned int)desc.Format, (unsigned int)hrCopy, (int)submitErr );
+			m_bLoggedFirstSubmit = true;
+		}
+
+		bSubmittedOk = ( submitErr == EVRCompositorError_VRCompositorError_None );
+	}
+
+	pSrcSurf->Release();
+	return bSubmittedOk;
+#else
 	EnsureGLProcs();
 
 	if ( s_pfnGlGetIntegerv && s_pfnGlGetFBAttachmentParam )
@@ -1301,6 +1802,9 @@ void CHl2CoopVR::CreateRenderTargets( IMaterialSystem *pMaterialSystem )
 
 void CHl2CoopVR::InvalidateGLCache()
 {
+#ifdef _WIN32
+	WinVR_ReleaseSharedEyes();
+#endif
 	m_nCachedGLFbo[0] = m_nCachedGLFbo[1] = 0;
 	m_nCachedGLTex[0] = m_nCachedGLTex[1] = 0;
 	m_nCachedGLTexFmt[0] = m_nCachedGLTexFmt[1] = 0;
